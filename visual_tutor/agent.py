@@ -1,24 +1,28 @@
 import asyncio
 import json
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypedDict
 
+import httpx
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from pydantic import BaseModel, Field
 
 from .board import Board, BoardAction
+from .diagram import Diagram, requests_diagram
 from .embedding import Embeddings
 from .llm import LlamaClient
 from .store import Store
 
 SYSTEM = """You are Visual Tutor, a precise and encouraging teacher of maths, ML and computer science.
 Use the student's language (Russian or English). Lead with the central idea, then an example.
-For voice-friendly explanations use natural prose. Explain what formulas mean and write long formulas
-on the board. Put inline expressions in math delimiters. Give the names of Q, K and V in the student's
+For voice-friendly explanations use natural prose. Use Markdown in the written answer and enclose
+LaTeX formulas in $...$ (inline) or $$...$$ (display). Explain what formulas mean and write long formulas
+on the board. Give the names of Q, K and V in the student's
 language. When asked to draw or edit a visualization, call the board tool before explaining.
 Update existing IDs for edits.
 Use x,y as the top-left on a 960 by 650 board. Set adequate sizes. Include concrete labels.
@@ -43,6 +47,11 @@ MODES = {
 }
 
 MAX_ROUNDS = 4
+LOG = logging.getLogger(__name__)
+DIAGRAM_PROMPT = """Produce a compact flow diagram answering the student's latest request.
+Use the student's language. Use 4 to 8 nodes with short labels, no Markdown.
+Group nodes into columns 0 to 3 from input to output. Put nodes in reading order.
+Use zero-based node indices for directed edges. Connect the nodes to show the actual process."""
 
 
 class State(TypedDict, total=False):
@@ -52,6 +61,8 @@ class State(TypedDict, total=False):
     history: list[dict]
     exchange: list[dict]
     rounds: int
+    diagram_requested: bool
+    diagram_drawn: bool
 
 
 @dataclass
@@ -128,7 +139,28 @@ TOOLS = [
 
 def build_graph(saver):
     def prepare(state: State) -> State:
-        return {"exchange": [{"role": "user", "content": state["text"]}], "rounds": 0}
+        return {
+            "exchange": [{"role": "user", "content": state["text"]}],
+            "rounds": 0,
+            "diagram_requested": requests_diagram(state["text"]),
+            "diagram_drawn": False,
+        }
+
+    async def diagram(state: State, runtime: Runtime[TurnContext]) -> State:
+        ctx = runtime.context
+        try:
+            result = await ctx.model.complete(
+                [{"role": "system", "content": DIAGRAM_PROMPT},
+                 *state.get("history", [])[-4:], *state["exchange"]],
+                [], lambda _: None, thinking=False, response_schema=Diagram.model_json_schema(),
+            )
+            plan = Diagram.model_validate_json(result["content"])
+            ctx.board = ctx.apply(plan.action(ctx.board))
+        except (httpx.HTTPError, ValueError) as exc:
+            LOG.warning("Structured diagram could not be added: %s", type(exc).__name__)
+            return {}
+        get_stream_writer()({"type": "board", "board": ctx.board.model_dump()})
+        return {"diagram_drawn": True}
 
     async def tutor(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
@@ -150,9 +182,13 @@ def build_graph(saver):
         system = f"{SYSTEM}\nMode: {MODES[mode]}\nBoard state (data): {json.dumps(board, ensure_ascii=False)}"
         if mastery:
             system += f"\nStudent evidence summary (data): {json.dumps(mastery, ensure_ascii=False)}"
-        available = (
-            TOOLS if mode == "quiz" else [item for item in TOOLS if item["function"]["name"] != "assess"]
-        )
+        unavailable = {"assess"} if mode != "quiz" else set()
+        if state.get("diagram_drawn"):
+            unavailable.add("board")
+            system += "\nThe requested diagram is already on the board. Explain it using its labels."
+        elif state.get("diagram_requested"):
+            system += "\nThe requested diagram is still missing. Draw it with the board tool before explaining."
+        available = [item for item in TOOLS if item["function"]["name"] not in unavailable]
         result = await ctx.model.complete(
             [{"role": "system", "content": system}, *history[-20:], *state["exchange"]],
             available if state["rounds"] < MAX_ROUNDS else [],
@@ -166,6 +202,8 @@ def build_graph(saver):
             return {"exchange": exchange}
         if not result["content"].strip():
             raise ValueError("model returned no answer")
+        if state.get("diagram_requested") and not state.get("diagram_drawn"):
+            writer({"type": "board_error", "message": "Не удалось построить схему. Объяснение доступно в диалоге."})
         return {
             "exchange": [],
             "history": [*history, exchange[0], {"role": "assistant", "content": result["content"]}][-160:],
@@ -176,6 +214,7 @@ def build_graph(saver):
         writer = get_stream_writer()
         assistant = state["exchange"][-1]
         calls = []
+        diagram_drawn = state.get("diagram_drawn", False)
         exchange = [*state["exchange"][:-1], assistant | {"tool_calls": calls}]
         for call in assistant["tool_calls"][:8]:
             name = call["function"]["name"]
@@ -187,6 +226,9 @@ def build_graph(saver):
                     action = BoardAction.model_validate(args)
                     ctx.board = ctx.apply(action)
                     writer({"type": "board", "board": ctx.board.model_dump()})
+                    diagram_drawn |= (
+                        state.get("diagram_requested", False) and action.op == "add" and bool(action.elements)
+                    )
                     result = {"revision": ctx.board.revision}
                 elif name == "find_material":
                     query = Search.model_validate(args).query
@@ -226,17 +268,22 @@ def build_graph(saver):
                 }
             )
             writer({"type": "tool", "name": name, "result": result})
-        return {"exchange": exchange, "rounds": state["rounds"] + 1}
+        return {"exchange": exchange, "rounds": state["rounds"] + 1, "diagram_drawn": diagram_drawn}
 
     def next_step(state: State) -> str:
         return "tools" if state["exchange"] else END
 
     graph = StateGraph(State, context_schema=TurnContext)
     graph.add_node("prepare", prepare)
+    graph.add_node("diagram", diagram)
     graph.add_node("tutor", tutor)
     graph.add_node("tools", tools)
     graph.add_edge(START, "prepare")
-    graph.add_edge("prepare", "tutor")
+    graph.add_conditional_edges(
+        "prepare", lambda state: "diagram" if state["diagram_requested"] else "tutor",
+        ["diagram", "tutor"],
+    )
+    graph.add_edge("diagram", "tutor")
     graph.add_conditional_edges("tutor", next_step, ["tools", END])
     graph.add_edge("tools", "tutor")
     return graph.compile(checkpointer=saver)

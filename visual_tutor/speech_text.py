@@ -9,6 +9,11 @@ MATH_SPAN = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]|(?<!\\)\$\$(.*?)\$\$|(?<!\\
 MATH_TOKEN = re.compile(r"\\[A-Za-z]+|\d+(?:\.\d+)?|[A-Z](?![a-z])|[A-Za-z]+|[А-Яа-яЁё]+|\S")
 NUMBER = re.compile(r"\b(\d+)[.,](\d+)\b")
 TOKEN_INFLECTION = re.compile(r"\bтокен(?:ами|ах|ам|ов|ом|а|у|е|ы)?\b", re.IGNORECASE)
+INITIALISM = re.compile(r"\b([A-Z]{2,})(?:[-‑–]?(\d+))?\b")
+MATH_ENVIRONMENT = re.compile(
+    r"\\(?:begin|end)\s*\{(?:align(?:ed|at)?|gather(?:ed)?|split|equation|"
+    r"multline|(?:[pbBvV]?matrix)|cases)\*?\}"
+)
 
 SYMBOLS = {
     "π": ("пи", "pi"),
@@ -42,6 +47,20 @@ SYMBOLS = {
     "∫": ("интеграл", "integral"),
     "∂": ("частная производная", "partial derivative"),
     "∇": ("градиент", "gradient"),
+    "γ": ("гамма", "gamma"),
+    "δ": ("дельта", "delta"),
+    "ε": ("эпсилон", "epsilon"),
+    "η": ("эта", "eta"),
+    "λ": ("лямбда", "lambda"),
+    "μ": ("мю", "mu"),
+    "ρ": ("ро", "rho"),
+    "τ": ("тау", "tau"),
+    "φ": ("фи", "phi"),
+    "ψ": ("пси", "psi"),
+    "ω": ("омега", "omega"),
+    "∏": ("произведение", "product"),
+    "⇒": ("следовательно", "implies"),
+    "⊙": ("поэлементно умножить на", "element-wise times"),
 }
 COMMANDS = {
     r"\pi": "π",
@@ -73,12 +92,63 @@ COMMANDS = {
     r"\sin": "sine",
     r"\tan": "tangent",
     r"\log": "logarithm",
+    r"\ln": "natural logarithm",
+    r"\exp": "exponential",
+    r"\sinh": "hyperbolic sine",
+    r"\cosh": "hyperbolic cosine",
+    r"\tanh": "hyperbolic tangent",
+    r"\max": "maximum",
+    r"\min": "minimum",
+    r"\argmax": "index of the maximum",
+    r"\argmin": "index of the minimum",
+    r"\gamma": "γ",
+    r"\delta": "δ",
+    r"\epsilon": "ε",
+    r"\varepsilon": "ε",
+    r"\eta": "η",
+    r"\lambda": "λ",
+    r"\mu": "μ",
+    r"\rho": "ρ",
+    r"\tau": "τ",
+    r"\phi": "φ",
+    r"\varphi": "φ",
+    r"\psi": "ψ",
+    r"\omega": "ω",
+    r"\prod": "∏",
+    r"\rightarrow": "→",
+    r"\Rightarrow": "⇒",
+    r"\implies": "⇒",
+    r"\odot": "⊙",
 }
-FUNCTIONS = {"cosine": "косинус", "sine": "синус", "tangent": "тангенс", "logarithm": "логарифм"}
+FUNCTIONS = {
+    "cosine": "косинус",
+    "sine": "синус",
+    "tangent": "тангенс",
+    "logarithm": "логарифм",
+    "natural logarithm": "натуральный логарифм",
+    "exponential": "экспонента",
+    "hyperbolic sine": "гиперболический синус",
+    "hyperbolic cosine": "гиперболический косинус",
+    "hyperbolic tangent": "гиперболический тангенс",
+    "maximum": "максимум",
+    "minimum": "минимум",
+    "index of the maximum": "индекс максимума",
+    "index of the minimum": "индекс минимума",
+}
+ACCENTS = {
+    r"\hat": ("с крышкой", "hat"),
+    r"\widehat": ("с крышкой", "hat"),
+    r"\bar": ("с чертой", "bar"),
+    r"\overline": ("с чертой", "bar"),
+    r"\vec": ("со стрелкой", "vector"),
+    r"\dot": ("с точкой", "dot"),
+    r"\ddot": ("с двумя точками", "double dot"),
+    r"\tilde": ("с тильдой", "tilde"),
+}
 MATH_COMMAND = re.compile(
-    r"(?:" + "|".join(map(re.escape, (*COMMANDS, r"\frac", r"\dfrac", r"\tfrac", r"\sqrt", r"\lim"))) + r")\b"
+    r"(?:" + "|".join(map(re.escape, (*COMMANDS, *ACCENTS, r"\frac", r"\dfrac", r"\tfrac", r"\sqrt", r"\lim"))) + r")\b"
 )
-WRAPPERS = {r"\mathrm", r"\mathsf", r"\mathbf", r"\operatorname", r"\text", r"\mbox"}
+WRAPPERS = {r"\mathrm", r"\mathsf", r"\mathbf", r"\mathbb", r"\mathcal", r"\operatorname", r"\text", r"\mbox"}
 RAW_ARGUMENT = r"\{(?:[^{}]|\{[^{}]*\})*\}"
 RAW_FORMULA = re.compile(rf"\\[A-Za-z]+(?:\s*{RAW_ARGUMENT}){{1,2}}|\\[A-Za-z]+(?:\s+[A-Za-z0-9]\b)?")
 RUSSIAN_LETTERS = dict(
@@ -127,6 +197,11 @@ GLOSSARY = {
     "PyTorch": "Пайто́рч",
     "Qwen": "Квэ́н",
     "LoRA": "Ло́ра",
+    "ReLU": "рэлу́",
+    "GELU": "джэлу́",
+}
+INITIALISM_LETTERS = RUSSIAN_LETTERS | {
+    "c": "си", "g": "джи", "h": "эйч", "p": "пи", "t": "ти", "w": "дабл-ю", "y": "уай",
 }
 WORDS = re.compile(r"\b(?:" + "|".join(map(re.escape, GLOSSARY)) + r")\b", re.IGNORECASE)
 TERM_PRONUNCIATION = {term.casefold(): value for term, value in GLOSSARY.items()}
@@ -139,8 +214,15 @@ def _decimal(match: re.Match, english: bool) -> str:
     return f"{match[1]} {mark} {fraction}"
 
 
+def _spell_initialism(match: re.Match, english: bool) -> str:
+    letters = match[1] if english else [INITIALISM_LETTERS[letter.lower()] for letter in match[1]]
+    return " ".join([*letters, match[2]] if match[2] else letters)
+
+
 class _Math:
     def __init__(self, text: str, english: bool):
+        text = MATH_ENVIRONMENT.sub(" ", text).replace(r"\\", " ; ")
+        text = re.sub(r"\\[,;:! ]", " ", text)
         text = re.sub(r"(?<=[QKV])(?=[QKV])", " × ", text)
         if not english and NUMBER.fullmatch(text.strip()):
             text = NUMBER.sub(lambda match: _decimal(match, english), text)
@@ -178,7 +260,13 @@ class _Math:
         if token == "{":
             return self.read("}", depth + 1)
         if token in WRAPPERS:
-            return self.atom(depth + 1)
+            value = self.atom(depth + 1)
+            if token == r"\operatorname" and rf"\{value}" in COMMANDS:
+                function = COMMANDS[rf"\{value}"]
+                return function if self.english else FUNCTIONS.get(function, value)
+            return value
+        if token in ACCENTS:
+            return f"{self.atom(depth + 1)} {ACCENTS[token][self.english]}"
         if token == "|":
             if "|" not in self.tokens:
                 self.unsupported = True
@@ -200,7 +288,7 @@ class _Math:
                 ending = "end of root" if self.english else "конец подкоренного выражения"
                 return f"{root} {value}, {ending}"
             return f"{root} {value}"
-        if token in (r"\sum", "Σ", r"\int", "∫"):
+        if token in (r"\sum", "Σ", r"\int", "∫", r"\prod", "∏"):
             limits = {}
             while self.tokens and self.tokens[0] in ("_", "^"):
                 index = self.tokens.popleft()
@@ -226,7 +314,8 @@ class _Math:
             return "transposed" if self.english else "транспонированная"
         if token == r"\lim":
             return "limit" if self.english else "предел"
-        if token in (r"\left", r"\right", r"\quad", r"\qquad", "(", ")", "[", "]", "{", "}", "\\", "&", "$"):
+        if token in (r"\left", r"\right", r"\big", r"\bigl", r"\bigr", r"\quad", r"\qquad",
+                     r"\displaystyle", r"\textstyle", "(", ")", "[", "]", "{", "}", "&", "$"):
             return ""
         token = COMMANDS.get(token, token)
         if token in FUNCTIONS:
@@ -275,5 +364,6 @@ def normalize(text: str, language: str = "ru") -> str:
         text = TOKEN_INFLECTION.sub(lambda match: match[0][:2] + "\u0301" + match[0][2:], text)
         text = WORDS.sub(lambda match: TERM_PRONUNCIATION[match[0].casefold()], text)
         text = re.sub(r"\b[QKV]\b", lambda match: RUSSIAN_LETTERS[match[0].lower()], text)
+    text = INITIALISM.sub(lambda match: _spell_initialism(match, english), text)
     text = " ".join(re.sub(r"[#`$*_{}|\[\]\\]", " ", text).split())
     return re.sub(r"\s+([,.!?;:])", r"\1", text)

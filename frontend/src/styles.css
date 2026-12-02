@@ -121,8 +121,29 @@ input[type=range], input[type=checkbox] { accent-color:var(--purple); }
 .message { margin-bottom:11px; padding:10px 11px; border:1px solid #ebe7ee; border-radius:9px; }
 .message.user { margin-left:18px; background:#f0ebf9; }
 .message.assistant { margin-right:12px; background:#fffcf5; }
-.message span { font-size:10px; font-weight:700; color:#6e549a; }
-.message p { font-size:13px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
+.message > span { font-size:10px; font-weight:700; color:#6e549a; }
+.message.user > p { font-size:13px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
+.answer { font-size:13px; line-height:1.65; overflow-wrap:anywhere; }
+.answer > * { margin:8px 0; }
+.answer > :last-child { margin-bottom:0; }
+.answer :is(h1,h2,h3,h4,h5,h6) { color:#32254d; line-height:1.35; }
+.answer h1 { font-size:19px; }
+.answer h2 { font-size:16px; }
+.answer :is(h3,h4,h5,h6) { font-size:14px; }
+.answer :is(ol,ul) { padding-left:21px; }
+.answer li + li { margin-top:3px; }
+.answer a { color:#593c99; text-underline-offset:2px; }
+.answer blockquote { padding-left:10px; border-left:2px solid #c8b8e4; color:#5f536a; }
+.answer hr { border:0; border-top:1px solid #e7deed; }
+.answer code { padding:1px 4px; border-radius:4px; background:#ede7f3; }
+.answer pre { padding:9px; border-radius:7px; background:#f2edf6; overflow:auto; }
+.answer pre code { padding:0; background:transparent; }
+.answer-table, .answer .katex-display { overflow-x:auto; overflow-y:hidden; }
+.answer .katex-display { padding:3px 0; }
+.answer .katex-display > .katex { width:max-content; min-width:100%; }
+.answer table { border-collapse:collapse; width:100%; }
+.answer :is(th,td) { padding:4px 7px; border:1px solid #e7deed; }
+.answer th { background:#f2edf6; text-align:left; }
 .composer { border-top:1px solid var(--border); padding:10px 13px 0; }
 .mode-row { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; font-size:11px; color:var(--quiet); }
 .mode-row label:first-child { display:flex; align-items:center; gap:5px; }

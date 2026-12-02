@@ -49,3 +49,13 @@ def test_math_preserves_inequality_absolute_value_and_root_scope():
     assert normalize(r"$|x|=2$", "en") == "absolute value of x equals 2"
     assert normalize(r"$\sqrt{x+y}$") == "корень из икс плюс игрек, конец подкоренного выражения"
     assert normalize(r"$\sqrt{x}+y$") == "корень из икс плюс игрек"
+
+
+def test_names_initialisms_and_reads_recurrence_in_math_environment():
+    spoken = normalize(
+        r"RNN и GPT-4. \[\begin{aligned}h_t &= \tanh(W_h h_{t-1} + \hat{x})\end{aligned}\]"
+    )
+    assert "эр эн эн и джи пи ти 4" in spoken
+    assert "гиперболический тангенс" in spoken
+    assert "икс с крышкой" in spoken
+    assert "формула приведена" not in spoken

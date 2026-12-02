@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { Whiteboard } from "./Board";
+import { Answer } from "./Answer";
 import { api, json, type Board, type DocumentItem, type Element, type Event, type Evidence,
   type Health, type Message, type Session, type Snapshot } from "./types";
 import "./styles.css";
@@ -251,7 +252,9 @@ function App() {
           setBusy(false); setStatus("Готов к уроку");
           void refresh(sid).catch(report);
         }
-        if (e.type === "error" || e.type === "voice_error") setNotice(e.message ?? "Ошибка ответа");
+        if (e.type === "error" || e.type === "voice_error" || e.type === "board_error") {
+          setNotice(e.message ?? "Ошибка ответа");
+        }
       };
     }
     connect();
@@ -506,7 +509,9 @@ function App() {
               {messages.length ? messages.map((msg,i)=>
                 <div className={`message ${msg.role}`} key={i}>
                   <span>{msg.role==="user"?"Вы":"Visual Tutor"}</span>
-                  <p>{msg.content || (busy?"…":"")}</p>
+                  {msg.role === "assistant"
+                    ? <Answer text={msg.content || (busy ? "…" : "")}/>
+                    : <p>{msg.content}</p>}
                 </div>
               ) : <div className="welcome">
                 <span className="greeting-icon" aria-hidden="true">✳</span>

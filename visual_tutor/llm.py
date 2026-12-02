@@ -24,6 +24,7 @@ class LlamaClient:
         on_text: Callable[[str], Any],
         *,
         thinking: bool = False,
+        response_schema: dict | None = None,
     ) -> dict:
         payload = {
             "model": self.model,
@@ -35,6 +36,8 @@ class LlamaClient:
         }
         if tools:
             payload["tools"] = tools
+        if response_schema is not None:
+            payload["response_format"] = {"type": "json_object", "schema": response_schema}
         chunks = []
         calls: dict[int, dict] = {}
         ended = False

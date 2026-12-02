@@ -4,7 +4,16 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from visual_tutor.agent import TurnContext, build_graph
 from visual_tutor.board import Board
+from visual_tutor.diagram import requests_diagram
 from visual_tutor.store import Store
+
+
+def test_diagram_route_distinguishes_new_schematics_from_board_edits():
+    assert requests_diagram("Можешь нарисовать схему RNN?")
+    assert requests_diagram("Покажи на доске, как устроена RNN")
+    assert not requests_diagram("Нарисуй график синуса")
+    assert not requests_diagram("Измени схему на доске")
+    assert not requests_diagram("Не рисуй схему, объясни словами")
 
 
 class Model:
@@ -79,13 +88,42 @@ async def test_graph_recovers_from_truncated_board_arguments(tmp_path):
             lambda action: store.board_action(sid, action, "attention"),
         )
         state = await graph.ainvoke(
-            {"text": "Нарисуй мне схему механизма внимания", "mode": "chat"},
+            {"text": "Добавь на доску прямоугольник Q", "mode": "chat"},
             {"configurable": {"thread_id": sid}},
             context=ctx,
         )
         assert state["history"][-1]["content"] == "Готово."
         assert store.board(sid).revision == 1
         assert store.board(sid).elements["q"].label == "Q"
+
+
+async def test_drawing_request_in_chat_creates_scene_when_model_never_calls_a_tool(tmp_path):
+    class ProseModel:
+        async def complete(self, messages, tools, on_text, *, thinking, response_schema=None):
+            if response_schema:
+                return {"role": "assistant", "content": json.dumps({
+                    "nodes": [{"label": "Запросы", "column": 0}, {"label": "Веса", "column": 1}],
+                    "edges": [{"source": 0, "target": 1}],
+                })}
+            on_text("На схеме запросы задают веса.")
+            return {"role": "assistant", "content": "На схеме запросы задают веса."}
+
+    store = Store(tmp_path / "data.db")
+    sid = store.create("Attention")["id"]
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "graph.db")) as saver:
+        ctx = TurnContext(
+            sid, ProseModel(), store, Board(),
+            lambda action: store.board_action(sid, action, "drawing"),
+        )
+        graph = build_graph(saver)
+        events = [event async for event in graph.astream(
+            {"text": "Нарисуй мне схему механизма внимания", "mode": "chat"},
+            {"configurable": {"thread_id": sid}}, context=ctx, stream_mode="custom",
+        )]
+        assert store.board(sid).revision == 1
+        assert {element.label for element in store.board(sid).elements.values()} >= {"Запросы", "Веса"}
+        event_types = [event["type"] for event in events]
+        assert event_types.index("board") < event_types.index("delta")
 
 
 async def test_graph_calls_board_tool_then_persists_visible_transcript(tmp_path):
