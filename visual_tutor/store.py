@@ -24,6 +24,10 @@ class Store:
                     session_id TEXT REFERENCES session(id) ON DELETE CASCADE,
                     id TEXT, PRIMARY KEY (session_id, id)
                 );
+                CREATE TABLE IF NOT EXISTS board_page (
+                    session_id TEXT REFERENCES session(id) ON DELETE CASCADE,
+                    page INTEGER NOT NULL, board TEXT NOT NULL, PRIMARY KEY (session_id, page)
+                );
                 CREATE TABLE IF NOT EXISTS document (
                     id TEXT PRIMARY KEY, session_id TEXT REFERENCES session(id) ON DELETE CASCADE,
                     title TEXT NOT NULL, chunks INTEGER NOT NULL
@@ -72,12 +76,20 @@ class Store:
             if db.execute("UPDATE session SET title=? WHERE id=?", (title, sid)).rowcount != 1:
                 raise KeyError(sid)
 
-    def board(self, sid: str) -> Board:
+    def board(self, sid: str, page: int | None = None) -> Board:
         with self.connect() as db:
             row = db.execute("SELECT board FROM session WHERE id=?", (sid,)).fetchone()
-        if row is None:
-            raise KeyError(sid)
-        return Board.model_validate_json(row["board"])
+            if row is None:
+                raise KeyError(sid)
+            board = Board.model_validate_json(row["board"])
+            if page is None or page == board.page:
+                return board
+            archived = db.execute(
+                "SELECT board FROM board_page WHERE session_id=? AND page=?", (sid, page)
+            ).fetchone()
+            if archived is None:
+                raise KeyError(page)
+            return Board.model_validate_json(archived["board"])
 
     def board_action(self, sid: str, action: BoardAction, cue: str) -> Board:
         with self.connect() as db:
@@ -88,10 +100,12 @@ class Store:
             board = Board.model_validate_json(row["board"])
             if db.execute("SELECT 1 FROM cue WHERE session_id=? AND id=?", (sid, cue)).fetchone():
                 return board
-            board = board.apply(action)
-            db.execute("UPDATE session SET board=? WHERE id=?", (board.model_dump_json(), sid))
+            updated = board.apply(action)
+            if updated.page != board.page:
+                db.execute("INSERT INTO board_page VALUES (?,?,?)", (sid, board.page, board.model_dump_json()))
+            db.execute("UPDATE session SET board=? WHERE id=?", (updated.model_dump_json(), sid))
             db.execute("INSERT INTO cue VALUES (?,?)", (sid, cue))
-            return board
+            return updated
 
     def delete(self, sid: str) -> None:
         with self.connect() as db:

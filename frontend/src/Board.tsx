@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import katex from "katex";
 import "katex/dist/katex.min.css";
 import type { Board as Scene, Element } from "./types";
@@ -151,6 +151,20 @@ export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: 
   board: Scene; focus: string | null; scale: number; add: () => void; disabled: boolean;
   onParameter: (el: Element, key: string, value: number) => void;
 }) {
+  const viewport = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const container = viewport.current;
+    const mark = container?.querySelector("[data-narration-focus]");
+    if (!container || !mark) return;
+    const bounds = container.getBoundingClientRect();
+    const target = mark.getBoundingClientRect();
+    const horizontal = target.left < bounds.left || target.right > bounds.right;
+    const vertical = target.top < bounds.top || target.bottom > bounds.bottom;
+    if (horizontal || vertical) container.scrollBy({
+      left: horizontal ? (target.left + target.right - bounds.left - bounds.right) / 2 : 0,
+      top: vertical ? (target.top + target.bottom - bounds.top - bounds.bottom) / 2 : 0,
+    });
+  }, [focus, board.revision, scale]);
   const entries = Object.values(board.elements);
   const sim = entries.find(el=>el.simulation);
   const shapes = entries.filter(el=>el.visible && el.kind !== "connector" && el.kind !== "graph_edge");
@@ -159,7 +173,7 @@ export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: 
   const maxX = Math.max(960, ...shapes.map(el=>el.x + el.width + 24));
   const maxY = Math.max(650, ...shapes.map(el=>el.y + el.height + 24));
   return <>
-    <div className="board-scroll">
+    <div className="board-scroll" ref={viewport}>
       {entries.length ? <svg className="scene" viewBox={`${minX} ${minY} ${maxX-minX} ${maxY-minY}`} aria-label="Объекты учебной доски"
         style={{width:`${scale}%`, minWidth:`${scale}%`}}>
         <defs><marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">

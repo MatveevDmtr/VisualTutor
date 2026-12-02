@@ -14,7 +14,7 @@ const SHORTCUTS = [
   ["∿", "Нарисуй график", "Нарисуй интерактивный график синуса и объясни, что меняет амплитуда."],
   ["◇", "Проверь знания", "Проверь, понимаю ли я градиентный спуск. Задай один вопрос."],
 ];
-const NEW_BOARD: Board = { revision: 0, elements: {} };
+const NEW_BOARD: Board = { revision: 0, page: 1, elements: {} };
 const INITIAL_PENDING = "Подключение…";
 const SILENT_WAV = "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==";
 const VOICE_PREFERENCE = "visual-tutor-voice";
@@ -30,6 +30,7 @@ function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sid, setSid] = useState("");
   const [board, setBoard] = useState<Board>(NEW_BOARD);
+  const [archive, setArchive] = useState<Board | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [knowledge, setKnowledge] = useState<Evidence[]>([]);
@@ -56,7 +57,6 @@ function App() {
   const ws = useRef<WebSocket|null>(null);
   const player = useRef<HTMLAudioElement|null>(null);
   const audio = useRef<{ play: () => void; release: () => void } | null>(null);
-  const audioQueue = useRef<Pick<Event, "wav" | "clip" | "turn" | "focus">[]>([]);
   const activeTurn = useRef<string | null>(null);
   const micSetup = useRef<object | null>(null);
   const microphone = useRef(toggleRecording);
@@ -65,6 +65,7 @@ function App() {
   const preferences = useRef({ speed, volume });
   const current = useRef(sid);
   const boardWrites = useRef(Promise.resolve());
+  const boardNavigation = useRef(0);
   const initial = useRef(false);
 
   preferences.current = { speed, volume };
@@ -92,8 +93,9 @@ function App() {
   async function refresh(id: string) {
     const turn = activeTurn.current;
     const state = await api<Snapshot>("/sessions/" + id);
-    if (current.current !== id || turn !== activeTurn.current) return;
+    if (current.current !== id) return;
     setBoard(old => state.board.revision >= old.revision ? state.board : old);
+    if (turn !== activeTurn.current) return;
     setMessages(state.messages);
     setDocs(state.documents);
     setKnowledge(state.knowledge);
@@ -106,7 +108,6 @@ function App() {
   };
 
   function silence() {
-    audioQueue.current = [];
     audio.current?.release();
     audio.current = null;
     setPlaying(false);
@@ -122,19 +123,20 @@ function App() {
     void element.play().catch(() => undefined);
   }
 
-  function playNext() {
-    if (audio.current) return;
-    const next = audioQueue.current.shift();
-    if (!next?.wav) {
-      setPlaying(false);
-      return;
-    }
-    const { clip: clipId, turn } = next;
+  function playAudio(next: Event) {
+    if (!next.wav) return;
+    const binary = atob(next.wav);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+    const source = URL.createObjectURL(new Blob([bytes], {type:"audio/wav"}));
+    audio.current?.release();
     const a = player.current ?? (player.current = new Audio());
-    const source = "data:audio/wav;base64," + next.wav;
     const clip = { play, release };
+    const cues = next.cues ?? [{start_ms:0, focus:next.focus ?? null}];
+    let audible = false;
     audio.current = clip;
     setPlaying(true);
+    setFocus(null);
     a.src = source;
     a.volume = preferences.current.volume;
     a.playbackRate = preferences.current.speed;
@@ -142,18 +144,19 @@ function App() {
       a.onplaying = null;
       a.onwaiting = null;
       a.onpause = null;
+      a.ontimeupdate = null;
       a.onended = null;
       a.onerror = null;
       a.pause();
+      URL.revokeObjectURL(source);
     }
     function finish() {
       if (audio.current === clip) {
         release();
         audio.current = null;
+        setPlaying(false);
         setAudioBlocked(false);
         setFocus(null);
-        if (clipId) signal({type:"audio_finished", turn, clip:clipId});
-        playNext();
       }
     }
     function unavailable() {
@@ -168,12 +171,24 @@ function App() {
         else unavailable();
       });
     }
+    function updateFocus() {
+      if (audio.current !== clip || !audible) return;
+      let target = null;
+      for (const cue of cues) {
+        if (cue.start_ms > a.currentTime * 1000) break;
+        target = cue.focus;
+      }
+      setFocus(target);
+    }
     a.onplaying = () => {
-      if (audio.current !== clip || a.currentSrc !== source) return;
+      if (audio.current !== clip) return;
+      audible = true;
       setAudioBlocked(false);
-      setFocus(next.focus ?? null);
+      updateFocus();
     };
+    a.ontimeupdate = updateFocus;
     a.onwaiting = a.onpause = () => {
+      audible = false;
       if (audio.current === clip) setFocus(null);
     };
     a.onended = finish;
@@ -211,7 +226,7 @@ function App() {
     if (!sid) return;
     activeTurn.current = null;
     setUploading(false);
-    setInput(""); setBoard(NEW_BOARD); setMessages([]); setDocs([]); setKnowledge([]);
+    setInput(""); setBoard(NEW_BOARD); setArchive(null); setMessages([]); setDocs([]); setKnowledge([]);
     setStatus(INITIAL_PENDING); setBusy(false); setNotice("");
     let closed = false, timer: ReturnType<typeof setTimeout>;
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -227,7 +242,7 @@ function App() {
       channel.onclose = () => {
         if (!closed) {
           activeTurn.current = null;
-          setBusy(false); silence(); disconnectMic();
+          setBusy(false); disconnectMic();
           setStatus("Связь прервана");
           timer = setTimeout(() => { if (!closed) connect(); }, 1400);
         }
@@ -252,10 +267,7 @@ function App() {
           const next = e.board;
           setBoard(old => next.revision >= old.revision ? next : old);
         }
-        if (e.type === "audio" && e.wav) {
-          audioQueue.current.push({ wav: e.wav, clip: e.clip, turn: e.turn, focus: e.focus });
-          playNext();
-        }
+        if (e.type === "audio" && e.wav) playAudio(e);
         if (e.type === "cancelled" || e.type === "done" || e.type === "error") {
           if (e.type === "error") { activeTurn.current = null; silence(); }
           setBusy(false); setStatus("Готов к уроку");
@@ -273,6 +285,10 @@ function App() {
   }, [sid]);
 
   useEffect(() => { threadEnd.current?.scrollIntoView({block:"nearest"}); }, [messages]);
+  const shownBoard = archive ?? board;
+  const pageNumber = shownBoard.page ?? 1;
+  const latestPage = board.page ?? 1;
+  useEffect(() => { setZoom(100); }, [pageNumber, sid]);
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
@@ -289,10 +305,12 @@ function App() {
     if (!text.trim() || busy || playing || recording) return;
     enableAudio();
     const request_id = crypto.randomUUID();
-    if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking, audio_flow:true})) {
+    if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking})) {
       setNotice("Соединение устанавливается. Повторите отправку."); return;
     }
     activeTurn.current = request_id;
+    boardNavigation.current++;
+    setArchive(null);
     setInput(""); setBusy(true); setNotice(""); setTab("dialog");
   }
 
@@ -305,8 +323,10 @@ function App() {
     if (!record.current) return;
     disconnectMic();
     const request_id = crypto.randomUUID();
-    if (signal({type:"audio_end", request_id, mode, voice:voice||null, thinking, language:null, audio_flow:true})) {
+    if (signal({type:"audio_end", request_id, mode, voice:voice||null, thinking, language:null})) {
       activeTurn.current = request_id;
+      boardNavigation.current++;
+      setArchive(null);
       setBusy(true);
     }
   }
@@ -384,6 +404,18 @@ function App() {
     }
   }
 
+  async function showBoardPage(page: number) {
+    const id = current.current;
+    const request = ++boardNavigation.current;
+    if (page === latestPage) { setArchive(null); return; }
+    try {
+      const saved = await api<Board>(`/sessions/${id}/board/${page}`);
+      if (current.current === id && request === boardNavigation.current) setArchive(saved);
+    } catch (err) {
+      if (current.current === id && request === boardNavigation.current) report(err);
+    }
+  }
+
   async function patchBoard(action: object) {
     const id = current.current;
     try {
@@ -455,7 +487,7 @@ function App() {
   }
 
   const active = sessions.find(item=>item.id===sid);
-  const boardSize = Object.keys(board.elements).length;
+  const boardSize = Object.keys(shownBoard.elements).length;
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><span className="brand-icon"><Logo/></span><span>Visual Tutor<small>УЧЕБНАЯ СТУДИЯ</small></span></div>
@@ -489,17 +521,27 @@ function App() {
               <button className="zoom" title="Сбросить масштаб" onClick={()=>setZoom(100)}>{zoom}%</button>
               <button title="Увеличить" onClick={()=>setZoom(x=>Math.min(180,x+10))}>＋</button>
               <button title="Очистить доску" onClick={()=>void patchBoard({op:"clear",expected_revision:board.revision})}
-                disabled={!boardSize||busy||playing} aria-label="Очистить доску">⌫</button>
+                disabled={!boardSize||!!archive||busy||playing} aria-label="Очистить доску">⌫</button>
             </div>
           </header>
           <div className="board-area">
-            <Whiteboard board={board} focus={focus} scale={zoom} disabled={!sid||busy||playing} onParameter={parameter}
+            <Whiteboard key={pageNumber} board={shownBoard} focus={focus} scale={zoom}
+              disabled={!sid||!!archive||busy||playing} onParameter={parameter}
               add={()=>void patchBoard({op:"add",expected_revision:board.revision,elements:[{
                 id:"sine-"+crypto.randomUUID(),kind:"function_plot",label:"Синусоида",x:130,y:110,width:650,height:330,
                 simulation:"sine",parameters:{a:1,b:1,c:0},style:{fill:"#eee9fa",stroke:"#6c53c1"},
               }]})}/>
           </div>
-          <footer className="board-footer"><span><i/> {boardSize ? `Объекты: ${boardSize}` : "Свободное поле"}</span><span>Ревизия {board.revision}</span></footer>
+          <footer className="board-footer">
+            <span><i/> {boardSize ? `Объекты: ${boardSize}` : "Свободное поле"}</span>
+            {latestPage > 1 ? <nav className="board-pages" aria-label="Страницы доски">
+              <button aria-label="Предыдущая доска" onClick={()=>void showBoardPage(pageNumber-1)}
+                disabled={pageNumber===1||busy||playing||recording}>‹</button>
+              <span>Доска {pageNumber} из {latestPage}</span>
+              <button aria-label="Следующая доска" onClick={()=>void showBoardPage(pageNumber+1)}
+                disabled={pageNumber===latestPage||busy||playing||recording}>›</button>
+            </nav> : <span>Ревизия {shownBoard.revision}</span>}
+          </footer>
         </section>
         <aside className="tutor-panel">
           <header className="tutor-header">
@@ -519,7 +561,10 @@ function App() {
                 <div className={`message ${msg.role}`} key={i}>
                   <span>{msg.role==="user"?"Вы":"Visual Tutor"}</span>
                   {msg.role === "assistant"
-                    ? <Answer text={msg.content || (busy ? "…" : "")}/>
+                    ? <><Answer text={msg.content || (busy ? "…" : "")}/>
+                      {msg.board_page && <button className="answer-board" disabled={busy||playing||recording}
+                        onClick={()=>void showBoardPage(msg.board_page!)}>Доска {msg.board_page}</button>}
+                    </>
                     : <p>{msg.content}</p>}
                 </div>
               ) : <div className="welcome">

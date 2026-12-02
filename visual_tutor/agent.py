@@ -24,7 +24,8 @@ For voice-friendly explanations use natural prose. Use Markdown in the written a
 LaTeX formulas in $...$ (inline) or $$...$$ (display). Explain what formulas mean and write long formulas
 on the board. Give the names of Q, K and V in the student's
 language. When asked to draw or edit a visualization, call the board tool before explaining.
-Update existing IDs for edits.
+Update existing IDs for edits and use add to extend the current page. For an independent drawing,
+use board op "new" with its elements in the same call. This saves the previous page.
 Use x,y as the top-left on a 960 by 650 board. Set adequate sizes. Include concrete labels.
 Plot example: function_plot with simulation sine or quadratic and parameters a,b,c; function_plot with
 values [[x,y], ...] for arbitrary samples. Matrix, tensor, heatmap use numeric rows in values.
@@ -50,6 +51,8 @@ MAX_ROUNDS = 4
 LOG = logging.getLogger(__name__)
 DIAGRAM_PROMPT = """Produce a compact flow diagram answering the student's latest request.
 Use the student's language. Use 4 to 8 nodes with short labels, no Markdown.
+Set page_mode to "new" for an independent diagram or a fresh drawing of the same subject.
+Set page_mode to "continue" if the user asks to extend the current diagram with additional detail.
 Group nodes into columns 0 to 3 from input to output. Put nodes in reading order.
 Use zero-based node indices for directed edges. Connect the nodes to show the actual process."""
 
@@ -63,6 +66,7 @@ class State(TypedDict, total=False):
     rounds: int
     diagram_requested: bool
     diagram_drawn: bool
+    initial_board_revision: int
 
 
 @dataclass
@@ -120,7 +124,7 @@ def tool(name: str, description: str, schema: type[BaseModel]) -> dict:
 TOOLS = [
     tool(
         "board",
-        "Add, update, remove or clear validated board elements; use changes keyed by existing IDs.",
+        "Draw a new page, extend the current page, or edit its elements by existing IDs.",
         BoardAction,
     ),
     tool(
@@ -137,21 +141,28 @@ TOOLS = [
 ]
 
 
+def model_history(history: list[dict]) -> list[dict]:
+    return [{"role": message["role"], "content": message["content"]} for message in history]
+
+
 def build_graph(saver):
-    def prepare(state: State) -> State:
+    def prepare(state: State, runtime: Runtime[TurnContext]) -> State:
         return {
             "exchange": [{"role": "user", "content": state["text"]}],
             "rounds": 0,
             "diagram_requested": requests_diagram(state["text"]),
             "diagram_drawn": False,
+            "initial_board_revision": runtime.context.board.revision,
         }
 
     async def diagram(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
+        labels = [element.label[:100] for element in ctx.board.elements.values() if element.visible and element.label]
+        system = f"{DIAGRAM_PROMPT}\nCurrent page labels (data): {json.dumps(labels[:36], ensure_ascii=False)}"
         try:
             result = await ctx.model.complete(
-                [{"role": "system", "content": DIAGRAM_PROMPT},
-                 *state.get("history", [])[-4:], *state["exchange"]],
+                [{"role": "system", "content": system},
+                 *model_history(state.get("history", [])[-4:]), *state["exchange"]],
                 [], lambda _: None, thinking=False, response_schema=Diagram.model_json_schema(),
             )
             plan = Diagram.model_validate_json(result["content"])
@@ -190,7 +201,7 @@ def build_graph(saver):
             system += "\nThe requested diagram is still missing. Draw it with the board tool before explaining."
         available = [item for item in TOOLS if item["function"]["name"] not in unavailable]
         result = await ctx.model.complete(
-            [{"role": "system", "content": system}, *history[-20:], *state["exchange"]],
+            [{"role": "system", "content": system}, *model_history(history[-20:]), *state["exchange"]],
             available if state["rounds"] < MAX_ROUNDS else [],
             lambda text: writer({"type": "delta", "text": text}),
             thinking=state.get("thinking", False),
@@ -204,9 +215,12 @@ def build_graph(saver):
             raise ValueError("model returned no answer")
         if state.get("diagram_requested") and not state.get("diagram_drawn"):
             writer({"type": "board_error", "message": "Не удалось построить схему. Объяснение доступно в диалоге."})
+        answer = {"role": "assistant", "content": result["content"]}
+        if ctx.board.revision != state["initial_board_revision"]:
+            answer["board_page"] = ctx.board.page
         return {
             "exchange": [],
-            "history": [*history, exchange[0], {"role": "assistant", "content": result["content"]}][-160:],
+            "history": [*history, exchange[0], answer][-160:],
         }
 
     async def tools(state: State, runtime: Runtime[TurnContext]) -> State:
@@ -227,7 +241,7 @@ def build_graph(saver):
                     ctx.board = ctx.apply(action)
                     writer({"type": "board", "board": ctx.board.model_dump()})
                     diagram_drawn |= (
-                        state.get("diagram_requested", False) and action.op == "add" and bool(action.elements)
+                        state.get("diagram_requested", False) and action.op in ("add", "new") and bool(action.elements)
                     )
                     result = {"revision": ctx.board.revision}
                 elif name == "find_material":

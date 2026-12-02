@@ -13,7 +13,7 @@ test("start the microphone with Alt+M and play a response with the default voice
       const play = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function () {
         this.addEventListener("playing", () => {
-          if (this.currentSrc.length > 1000) document.documentElement.dataset.voicePlayback = "started";
+          if (this.currentSrc.startsWith("blob:")) document.documentElement.dataset.voicePlayback = "started";
         }, { once: true });
         return play.call(this);
       };
@@ -45,9 +45,15 @@ test("draw attention and retain the spoken answer when autoplay needs permission
       const play = HTMLMediaElement.prototype.play;
       let blocked = false;
       HTMLMediaElement.prototype.play = function () {
-        if (!blocked && this.src.length > 1000) {
+        if (!blocked && this.src.startsWith("blob:")) {
           blocked = true;
           return Promise.reject(new DOMException("Test autoplay policy", "NotAllowedError"));
+        }
+        if (this.src.startsWith("blob:")) {
+          this.playbackRate = 3;
+          this.addEventListener("ended", () => {
+            if (this.currentTime >= this.duration - 0.05) document.documentElement.dataset.voicePlayback = "finished";
+          }, {once:true, capture:true});
         }
         return play.call(this);
       };
@@ -68,7 +74,7 @@ test("draw attention and retain the spoken answer when autoplay needs permission
     await play.click();
     await expect(play).toHaveCount(0);
     await expect(focus).toHaveCount(1, { timeout: 30_000 });
-    await page.getByRole("button", { name: "Остановить ответ" }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-voice-playback", "finished", {timeout:60_000});
     await expect(focus).toHaveCount(0);
     await expect(page.getByText("Готов к уроку", { exact: true })).toBeVisible();
   } finally {

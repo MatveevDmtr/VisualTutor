@@ -4,14 +4,13 @@ import json
 import logging
 import sqlite3
 import time
-import wave
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from io import BytesIO
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
+from wave import Error as WaveError
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
@@ -30,7 +29,7 @@ from .embedding import Embeddings
 from .llm import LlamaClient
 from .narration import narrate
 from .store import Store
-from .voice import MAX_PCM, Voice, select_voice
+from .voice import MAX_PCM, NARRATION_RATE, Voice, encode_wav, narration_pcm, select_voice
 
 LOG = logging.getLogger(__name__)
 
@@ -46,7 +45,6 @@ class Turn(BaseModel):
     voice: str | None = Field(default=None, max_length=40)
     language: Literal["ru", "en"] | None = None
     request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
-    audio_flow: bool = False
 
 
 def origin_allowed(origin: str | None, host: str | None) -> bool:
@@ -153,6 +151,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.active.pop(sid)
         return Response(status_code=204)
 
+    @app.get("/api/sessions/{sid}/board/{page}")
+    async def board_page(sid: str, page: int):
+        return app.state.store.board(sid, page)
+
     @app.patch("/api/sessions/{sid}/board")
     async def board_update(sid: str, action: BoardAction):
         if sid in app.state.active:
@@ -221,7 +223,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         task = None
         pcm = bytearray()
         recording = False
-        audio_window: tuple[str, asyncio.Semaphore, set[str]] | None = None
         owner = object()
 
         async def send(event: dict):
@@ -242,13 +243,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             release()
 
         async def run(request: Turn, audio: bytes | None):
-            nonlocal audio_window
             turn_id, now = request.request_id or uuid4().hex, time.monotonic()
-            # Synthesize a clip only when there is room in the playback window.
-            slots = asyncio.Semaphore(2)
-            outstanding: set[str] = set()
-            if request.audio_flow:
-                audio_window = turn_id, slots, outstanding
             voice = app.state.voice
             voice_name = None
             first_delta = None
@@ -258,43 +253,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             async def play(narration: list[tuple[str, str | None]]):
                 nonlocal first_audio
+                pcm = bytearray()
+                cues = []
                 for phrase, focus in narration:
-                    if request.audio_flow:
-                        await slots.acquire()
-                    try:
-                        wav = await asyncio.to_thread(voice.synthesize, phrase, voice_name)
-                        duration_ms = 0
-                        if wav:
-                            with wave.open(BytesIO(wav)) as sound:
-                                duration_ms = round(sound.getnframes() * 1000 / sound.getframerate())
-                    except (ValueError, RuntimeError, ImportError, OSError, wave.Error) as exc:
-                        LOG.warning("Local TTS failed (%s)", type(exc).__name__)
-                        await send(
-                            {
-                                "type": "voice_error",
-                                "turn": turn_id,
-                                "message": "Не удалось озвучить фрагмент. Текст доступен в диалоге.",
-                            }
-                        )
-                        wav = b""
-                    if wav:
-                        if first_audio is None:
-                            first_audio = time.monotonic() - now
-                        clip = uuid4().hex
-                        if request.audio_flow:
-                            outstanding.add(clip)
-                        await send(
-                            {
-                                "type": "audio",
-                                "turn": turn_id,
-                                "clip": clip,
-                                "wav": base64.b64encode(wav).decode("ascii"),
-                                "duration_ms": duration_ms,
-                                "focus": focus,
-                            }
-                        )
-                    elif request.audio_flow:
-                        slots.release()
+                    for attempt in range(2):
+                        try:
+                            wav = await asyncio.to_thread(voice.synthesize, phrase, voice_name)
+                            fragment = narration_pcm(wav)
+                        except (ValueError, RuntimeError, ImportError, OSError, EOFError, WaveError) as exc:
+                            if attempt == 1:
+                                LOG.warning("Local TTS failed (%s)", type(exc).__name__)
+                                await send({
+                                    "type": "voice_error", "turn": turn_id,
+                                    "message": "Не удалось озвучить один из фрагментов. Текст доступен в диалоге.",
+                                })
+                        else:
+                            cues.append({"start_ms": round(len(pcm) * 500 / NARRATION_RATE), "focus": focus})
+                            pcm.extend(fragment)
+                            break
+                if pcm:
+                    first_audio = time.monotonic() - now
+                    await send({
+                        "type": "audio", "turn": turn_id,
+                        "wav": base64.b64encode(encode_wav(pcm, NARRATION_RATE)).decode("ascii"),
+                        "duration_ms": round(len(pcm) * 500 / NARRATION_RATE),
+                        "cues": cues,
+                    })
 
             def apply(action):
                 return store.board_action(sid, action, uuid4().hex)
@@ -392,7 +376,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     }
                 )
             finally:
-                audio_window = None
                 release()
 
         try:
@@ -424,12 +407,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await stop()
                         recording = True
                         pcm.clear()
-                    elif kind == "audio_finished" and audio_window:
-                        audio_turn, slots, outstanding = audio_window
-                        clip = event.get("clip")
-                        if event.get("turn") == audio_turn and isinstance(clip, str) and clip in outstanding:
-                            outstanding.remove(clip)
-                            slots.release()
                     elif kind in ("turn", "audio_end"):
                         if sid in app.state.active or (task and not task.done()):
                             await send({"type": "error", "message": "Реплика уже выполняется"})

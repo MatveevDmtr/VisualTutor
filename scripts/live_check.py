@@ -53,7 +53,9 @@ async def main(base: str, use_voice: bool):
         assert (await http.get("/api/model")).is_success, "Configured model unavailable"
         sid = (await http.post("/api/sessions", json={"title": "Live verification"})).json()["id"]
         try:
-            async with connect(base.replace("http", "ws", 1) + f"/api/sessions/{sid}/live", proxy=None) as ws:
+            async with connect(
+                base.replace("http", "ws", 1) + f"/api/sessions/{sid}/live", proxy=None, max_size=16 * 1024**2,
+            ) as ws:
 
                 async def turn(text, mode="chat", voice=None, start=True):
                     if start:
@@ -69,8 +71,6 @@ async def main(base: str, use_voice: bool):
                                 raise AssertionError(
                                     f"{event}; event sequence: {[e['type'] for e in events]}"
                                 )
-                            for cue in event.get("cues", []):
-                                await ws.send(json.dumps({"type": "cue_played", "cue": cue}))
                             if event["type"] == "done":
                                 break
                     return events

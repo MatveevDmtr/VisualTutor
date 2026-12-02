@@ -1,6 +1,6 @@
 import pytest
 
-from visual_tutor.board import BoardAction
+from visual_tutor.board import BoardAction, BoardError
 from visual_tutor.store import Store
 
 
@@ -37,6 +37,26 @@ def test_evidence_is_distinct_from_explanation(tmp_path):
     assert record["evidence"] == "Нормирует вероятности"
     store.delete(sid)
     assert store.sessions() == []
+
+
+def test_new_board_archives_previous_page_and_is_idempotent(tmp_path):
+    path = tmp_path / "app.sqlite"
+    store = Store(path)
+    sid = store.create("Lesson")["id"]
+    with store.connect() as db:
+        db.execute("UPDATE session SET board=? WHERE id=?", ('{"revision":7,"elements":{}}', sid))
+    first = store.board_action(sid, BoardAction(op="new", elements=[{"id": "first", "kind": "text"}]), "a")
+    assert first.page == 1
+    action = BoardAction(op="new", elements=[{"id": "second", "kind": "text"}], expected_revision=8)
+    current = store.board_action(sid, action, "b")
+    assert current.page == 2 and current.revision == 9
+    assert list(current.elements) == ["second"]
+    assert Store(path).board(sid, 1) == first
+    assert store.board_action(sid, action, "b") == current
+    with pytest.raises(BoardError):
+        store.board_action(sid, BoardAction(op="new", expected_revision=8), "stale")
+    with pytest.raises(KeyError):
+        store.board(sid, 3)
 
 
 def test_vector_index_supports_cross_language_and_delete(tmp_path):

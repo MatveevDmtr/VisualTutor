@@ -82,6 +82,9 @@ small { color: var(--quiet); }
 .outline { border:1px solid #d9d0e5; background:#fffefa; border-radius:8px; padding:8px 10px; font-size:12px; font-weight:600; }
 .board-footer, .tutor-footer { min-height:39px; padding:11px 16px; display:flex; align-items:center; justify-content:space-between; color:var(--quiet); font-size:10px; }
 .board-footer i { margin-right:5px; background:var(--purple); }
+.board-pages { display:flex; align-items:center; gap:7px; }
+.board-pages button { min-width:24px; padding:0 4px; border:1px solid var(--border); border-radius:5px; font-size:17px; }
+.answer-board { margin-top:8px; padding:2px 6px; color:#593c99; font-size:11px; border:1px solid #d9d0e5; border-radius:5px; }
 .board-equation,.board-label,.object-label { height:100%; display:flex; align-items:center; padding:5px; color:var(--ink); overflow:hidden; }
 .object-label { justify-content:center; text-align:center; font-size:15px; font-weight:620; }
 .board-label { font-size:18px; }
@@ -90,7 +93,7 @@ small { color: var(--quiet); }
 .axis-label { fill:#635977; font-size:11px; }
 .highlighted { filter:drop-shadow(0 0 5px #e5ab4d); }
 .narration-focus, .narration-edge { pointer-events:none; }
-.narration-outline { fill:none; stroke:#7145b3; stroke-width:3; vector-effect:non-scaling-stroke; }
+.narration-outline { fill:none; stroke:#7145b3; stroke-width:4; vector-effect:non-scaling-stroke; }
 .narration-pointer { fill:#7145b3; stroke:#fffefa; stroke-width:2; }
 .narration-edge { stroke:#bc9fea; stroke-width:8; stroke-linecap:round; vector-effect:non-scaling-stroke; }
 .pulse { animation:pulse 1.2s ease-in-out 3; transform-box:fill-box; transform-origin:center; }

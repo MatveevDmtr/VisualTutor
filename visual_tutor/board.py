@@ -72,7 +72,7 @@ class Element(BaseModel):
 
 class BoardAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    op: Literal["add", "update", "remove", "clear"]
+    op: Literal["add", "update", "remove", "clear", "new"]
     expected_revision: int | None = Field(default=None, ge=0)
     elements: list[Element] = Field(default_factory=list, max_length=64)
     changes: dict[ElementId, dict] = Field(default_factory=dict, max_length=64)
@@ -81,13 +81,17 @@ class BoardAction(BaseModel):
 
 class Board(BaseModel):
     revision: int = 0
+    page: int = Field(default=1, ge=1)
     elements: dict[ElementId, Element] = Field(default_factory=dict)
 
     def apply(self, action: BoardAction) -> Self:
         if action.expected_revision is not None and action.expected_revision != self.revision:
             raise BoardError(f"stale board revision, expected {self.revision}")
-        elements = self.elements.copy()
-        if action.op == "add":
+        new_page = action.op == "new" and bool(self.elements)
+        elements = {} if new_page else self.elements.copy()
+        if action.op == "new" and not action.elements:
+            raise BoardError("a new board must contain elements")
+        if action.op in ("add", "new"):
             for element in action.elements:
                 if element.id in elements:
                     raise BoardError(f"element already exists: {element.id}")
@@ -116,4 +120,4 @@ class Board(BaseModel):
             for link in (element.source, element.target, *element.members):
                 if link is not None and link not in elements:
                     raise BoardError(f"missing linked element: {link}")
-        return type(self)(revision=self.revision + 1, elements=elements)
+        return type(self)(revision=self.revision + 1, page=self.page + int(new_page), elements=elements)

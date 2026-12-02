@@ -35,7 +35,7 @@ def test_narration_uses_completed_answer_and_valid_board_targets(tmp_path):
     with TestClient(app) as client:
         voice = StubVoice()
         model = StubModel([
-            {"text": "Запрос похож на вопрос к библиотекарю.", "focus": 1},
+            {"text": "Запрос похож на вопрос к библиотекарю.", "focus": 0},
             {"text": "Вес показывает пользу найденного материала.", "focus": 999},
         ], draw=True)
         app.state.model = model
@@ -51,7 +51,8 @@ def test_narration_uses_completed_answer_and_valid_board_targets(tmp_path):
             assert "board" in kinds and kinds.index("board") < kinds.index("audio")
             assert max(i for i, kind in enumerate(kinds) if kind == "delta") < kinds.index("audio")
             audio = [event for event in events if event["type"] == "audio"]
-            assert [clip.get("focus") for clip in audio] == ["note", None]
+            assert len(audio) == 1
+            assert audio[0]["cues"] == [{"start_ms": 0, "focus": "note"}, {"start_ms": 20, "focus": None}]
             assert voice.synthesized == [segment["text"] for segment in model.segments]
             assert model.written_answer in model.narration_input
             assert app.state.store.board(sid).revision == 1
@@ -102,37 +103,35 @@ class StubModel:
         return {"role": "assistant", "content": self.written_answer}
 
 
-def test_narration_audio_keeps_the_two_clip_window(tmp_path):
+def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_path):
+    class FlakyVoice(StubVoice):
+        def synthesize(self, text, name):
+            wav = super().synthesize(text, name)
+            return b"broken" if len(self.synthesized) == 3 else wav
+
     segments = [{"text": f"Следующая фраза номер {i}.", "focus": 0} for i in range(5)]
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
-        voice = StubVoice()
+        voice = FlakyVoice()
         app.state.model = StubModel(segments)
         app.state.voice = voice
         sid = client.post("/api/sessions", json={"title": "Long audio"}).json()["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
             ws.send_json({"type": "turn", "text": "Длинный ответ", "voice": "ru", "audio_flow": True})
             clips = []
-            while len(clips) < 2:
+            while True:
                 event = ws.receive_json()
-                assert event["type"] not in ("error", "done"), event
+                assert event["type"] != "error", event
                 if event["type"] == "audio":
                     clips.append(event)
-            assert all(clip.get("clip") for clip in clips)
-            assert len(voice.synthesized) == 2
-
-            seen = set()
-            while clips:
-                clip = clips.pop(0)
-                assert clip["clip"] not in seen
-                seen.add(clip["clip"])
-                ws.send_json({"type": "audio_finished", "turn": clip["turn"], "clip": clip["clip"]})
-                if len(seen) + len(clips) < len(segments):
-                    event = ws.receive_json()
-                    assert event["type"] == "audio", event
-                    clips.append(event)
-            assert len(seen) == len(segments)
-            assert ws.receive_json()["type"] == "done"
+                    assert "cues" in event
+                if event["type"] == "done":
+                    break
+            assert len(clips) == 1
+            assert [cue["start_ms"] for cue in clips[0]["cues"]] == [0, 20, 40, 60, 80]
+            assert clips[0]["duration_ms"] == 100
+            assert voice.synthesized[2] == voice.synthesized[3]
+            assert len(voice.synthesized) == 6
 
 
 def test_narration_failure_preserves_text_and_muted_turn_does_not_request_narration(tmp_path):

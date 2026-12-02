@@ -11,6 +11,7 @@ import httpx
 from .speech_text import normalize
 
 SAMPLE_RATE = 16_000
+NARRATION_RATE = 24_000
 MAX_PCM = 2 * SAMPLE_RATE * 90
 HOTWORDS = "attention self-attention softmax backpropagation PyTorch Qwen LoRA gradient descent flow matching"
 LOG = logging.getLogger(__name__)
@@ -26,11 +27,36 @@ def select_voice(requested: str | None, text: str, available: list[str]) -> str 
 def pcm_wav(pcm: bytes) -> bytes:
     if not pcm or len(pcm) % 2 or len(pcm) > MAX_PCM:
         raise ValueError("PCM must be 16-bit mono, 16 kHz, up to 90 seconds")
+    return encode_wav(pcm, SAMPLE_RATE)
+
+
+def encode_wav(pcm: bytes, rate: int) -> bytes:
     buffer = BytesIO()
     with wave.open(buffer, "wb") as wav:
-        wav.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
         wav.writeframes(pcm)
     return buffer.getvalue()
+
+
+def narration_pcm(wav: bytes) -> bytes:
+    with wave.open(BytesIO(wav)) as sound:
+        rate = sound.getframerate()
+        frames = sound.getnframes()
+        if (
+            sound.getnchannels() != 1 or sound.getsampwidth() != 2
+            or not 8000 <= rate <= 48000 or not 0 < frames <= rate * 35
+        ):
+            raise ValueError("Invalid narration PCM format or duration")
+        pcm = sound.readframes(frames)
+    if len(pcm) != 2 * frames:
+        raise ValueError("Truncated narration PCM")
+    if rate == NARRATION_RATE:
+        return pcm
+    # Python versions supported by this project include audioop. Only a mixed
+    # voice/sample-rate path needs conversion.
+    from audioop import ratecv
+
+    return ratecv(pcm, 2, 1, rate, NARRATION_RATE, None)[0]
 
 
 class Voice:

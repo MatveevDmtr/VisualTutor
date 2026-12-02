@@ -1,5 +1,6 @@
 import re
 from collections import Counter
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,12 +29,18 @@ _EDIT_OR_NEGATION = re.compile(
     r"do not draw|don't draw|update|remove|clear|redraw)\b",
     re.IGNORECASE,
 )
+_EXPLAIN_EXISTING = re.compile(
+    r"\b(?:объясни\w*|разбери\w*|explain)\s+(?:мне\s+)?(?:эт[уаой]+|текущ\w+|this|the current)\s+"
+    r"(?:схем\w*|диаграмм\w*|diagram)\b",
+    re.IGNORECASE,
+)
 
 
 def requests_diagram(text: str) -> bool:
     return bool(
         _REQUEST.search(text)
         and not _EDIT_OR_NEGATION.search(text)
+        and not _EXPLAIN_EXISTING.search(text)
         and (_STRUCTURED_DIAGRAM.search(text) or not _SPECIALIZED.search(text))
     )
 
@@ -52,6 +59,7 @@ class DiagramEdge(BaseModel):
 
 class Diagram(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    page_mode: Literal["new", "continue"] = "new"
     nodes: list[DiagramNode] = Field(min_length=2, max_length=12)
     edges: list[DiagramEdge] = Field(min_length=1, max_length=20)
 
@@ -63,7 +71,7 @@ class Diagram(BaseModel):
         prefix = f"diagram-{uuid4().hex[:12]}"
         top = max(
             (element.y + element.height + 70 for element in board.elements.values()
-             if element.visible and element.kind not in ("connector", "graph_edge")),
+             if self.page_mode == "continue" and element.visible and element.kind not in ("connector", "graph_edge")),
             default=50,
         )
         columns = sorted({node.column for node in self.nodes})
@@ -82,4 +90,7 @@ class Diagram(BaseModel):
                 id=f"{prefix}-edge-{i}", kind="connector",
                 source=elements[source].id, target=elements[target].id,
             ))
-        return BoardAction(op="add", elements=elements, expected_revision=board.revision)
+        return BoardAction(
+            op="new" if self.page_mode == "new" else "add",
+            elements=elements, expected_revision=board.revision,
+        )
