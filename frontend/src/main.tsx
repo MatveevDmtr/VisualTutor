@@ -15,6 +15,8 @@ const SHORTCUTS = [
 ];
 const NEW_BOARD: Board = { revision: 0, elements: {} };
 const INITIAL_PENDING = "Подключение…";
+const SILENT_WAV = "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==";
+const VOICE_PREFERENCE = "visual-tutor-voice";
 
 function Logo() {
   return <svg viewBox="0 0 26 26" fill="none" aria-hidden="true">
@@ -38,7 +40,7 @@ function App() {
   const [input, setInput] = useState("");
   const [zoom, setZoom] = useState(100);
   const [thinking, setThinking] = useState(false);
-  const [voice, setVoice] = useState("");
+  const [voice, setVoice] = useState(() => localStorage.getItem(VOICE_PREFERENCE) ?? "auto");
   const [speed, setSpeed] = useState(1);
   const [volume, setVolume] = useState(.8);
   const [recording, setRecording] = useState(false);
@@ -46,13 +48,16 @@ function App() {
   const [autoStop, setAutoStop] = useState(true);
   const [busy, setBusy] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [notice, setNotice] = useState("");
   const [uploading, setUploading] = useState(false);
   const ws = useRef<WebSocket|null>(null);
-  const audio = useRef<HTMLAudioElement|null>(null);
+  const player = useRef<HTMLAudioElement|null>(null);
+  const audio = useRef<{ play: () => void; release: () => void } | null>(null);
   const audioQueue = useRef<Pick<Event, "wav" | "cues" | "duration_ms">[]>([]);
   const activeTurn = useRef<string | null>(null);
   const micSetup = useRef<object | null>(null);
+  const microphone = useRef(toggleRecording);
   const record = useRef<{ ctx: AudioContext; stream: MediaStream; node: AudioWorkletNode }|null>(null);
   const threadEnd = useRef<HTMLDivElement>(null);
   const preferences = useRef({ speed, volume });
@@ -62,6 +67,7 @@ function App() {
 
   preferences.current = { speed, volume };
   current.current = sid;
+  microphone.current = toggleRecording;
 
   const selectSession = (id: string) => {
     setSid(id);
@@ -99,9 +105,18 @@ function App() {
 
   function silence() {
     audioQueue.current = [];
-    audio.current?.pause();
+    audio.current?.release();
     audio.current = null;
     setPlaying(false);
+    setAudioBlocked(false);
+  }
+
+  function enableAudio() {
+    if (!voice || player.current) return;
+    // Reuse the element allowed to play during the user's interaction.
+    const element = new Audio(SILENT_WAV);
+    player.current = element;
+    void element.play().catch(() => undefined);
   }
 
   function playNext() {
@@ -116,34 +131,56 @@ function App() {
       return;
     }
     const cues = next.cues;
-    const a = new Audio("data:audio/wav;base64," + next.wav);
-    audio.current = a;
+    const a = player.current ?? (player.current = new Audio());
+    const source = "data:audio/wav;base64," + next.wav;
+    const clip = { play, release };
+    audio.current = clip;
     setPlaying(true);
+    a.src = source;
     a.volume = preferences.current.volume;
     a.playbackRate = preferences.current.speed;
-    const finish = () => {
-      if (audio.current === a) {
+    function release() {
+      a.onplaying = null;
+      a.onended = null;
+      a.onerror = null;
+      a.pause();
+    }
+    function finish() {
+      if (audio.current === clip) {
+        release();
         audio.current = null;
+        setAudioBlocked(false);
         playNext();
       }
-    };
+    }
     let acknowledged = false;
-    const acknowledge = () => {
-      if (audio.current === a && !acknowledged) {
+    function acknowledge() {
+      if (audio.current === clip && !acknowledged) {
         acknowledged = true;
         cues?.forEach(cue => signal({type:"cue_played", cue}));
       }
+    }
+    function unavailable() {
+      if (audio.current !== clip) return;
+      acknowledge();
+      setNotice("Браузер не смог воспроизвести аудио.");
+      finish();
+    }
+    function play() {
+      void a.play().catch((error: DOMException) => {
+        if (audio.current !== clip) return;
+        if (error.name === "NotAllowedError") setAudioBlocked(true);
+        else unavailable();
+      });
+    }
+    a.onplaying = () => {
+      if (a.currentSrc !== source) return;
+      acknowledge();
+      setAudioBlocked(false);
     };
-    a.addEventListener("playing", acknowledge, {once:true});
-    a.addEventListener("ended", finish, {once:true});
-    a.addEventListener("error", () => { acknowledge(); finish(); }, {once:true});
-    void a.play().catch(() => {
-      if (audio.current === a) {
-        acknowledge();
-        setNotice("Браузер заблокировал звук. Ответ показан в текстовом режиме.");
-        finish();
-      }
-    });
+    a.onended = finish;
+    a.onerror = unavailable;
+    play();
   }
 
   function disconnectMic() {
@@ -243,8 +280,20 @@ function App() {
 
   useEffect(() => { threadEnd.current?.scrollIntoView({block:"nearest"}); }, [messages]);
 
+  useEffect(() => {
+    function handleShortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.code !== "KeyM" ||
+          !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      microphone.current();
+    }
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, []);
+
   function send(text: string, selectedMode = mode) {
     if (!text.trim() || busy || playing || recording) return;
+    enableAudio();
     const request_id = crypto.randomUUID();
     if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking})) {
       setNotice("Соединение устанавливается. Повторите отправку."); return;
@@ -268,12 +317,21 @@ function App() {
     }
   }
 
+  function toggleRecording() {
+    if (record.current) endRecording();
+    else if (current.current && health?.input) {
+      setTab("dialog");
+      void startRecording();
+    }
+  }
+
   async function startRecording() {
     if (!health?.input || record.current || micSetup.current) return;
     setNotice("");
     if (!navigator.mediaDevices?.getUserMedia) {
       setNotice("Микрофон доступен при открытии локального адреса или HTTPS."); return;
     }
+    enableAudio();
     let ctx: AudioContext | undefined, stream: MediaStream | undefined;
     const id = current.current;
     const setup = {};
@@ -452,7 +510,7 @@ function App() {
         <aside className="tutor-panel">
           <header className="tutor-header">
             <div className="tutor-avatar" aria-hidden="true">✦</div>
-            <div><h2>Преподаватель</h2><small role="status">{playing ? "Озвучиваю ответ" : status}</small></div>
+            <div><h2>Преподаватель</h2><small role="status">{audioBlocked ? "Звук ожидает разрешения" : playing ? "Озвучиваю ответ" : status}</small></div>
           </header>
           <nav className="tabs" aria-label="Панель урока">
             <button className={tab==="dialog"?"current":""} onClick={()=>setTab("dialog")}>Диалог</button>
@@ -460,6 +518,7 @@ function App() {
             <button className={tab==="learn"?"current":""} onClick={()=>setTab("learn")}>Знания</button>
           </nav>
           {notice && <div className="notice" role="alert"><span>{notice}</span><button onClick={()=>setNotice("")} aria-label="Закрыть уведомление">×</button></div>}
+          {audioBlocked && <button className="outline" type="button" onClick={()=>audio.current?.play()}>Воспроизвести звук</button>}
           {tab==="dialog" ? <>
             <div className="conversation" aria-label="История диалога">
               {messages.length ? messages.map((msg,i)=>
@@ -488,15 +547,17 @@ function App() {
                 onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send(input);}}}/>
               <div className="composer-buttons">
                 <button type="button" className={recording?"recording":"outline"} disabled={!health?.input||micPending}
-                  onClick={()=>recording?endRecording():void startRecording()} title={!health?.input?"Локальная STT-модель не настроена":undefined}>
-                  {recording?"■ Завершить запись":micPending?"Подключаю микрофон…":"♩ Микрофон"}
+                  onClick={toggleRecording} aria-keyshortcuts="Alt+M" title={health?.input?"Alt+M":"Локальная STT-модель не настроена"}>
+                  {recording?"■ Завершить запись":micPending?"Подключаю микрофон…":"♩ Микрофон"} <kbd>Alt+M</kbd>
                 </button>
                 <button type="button" className="ghost" onClick={stop} aria-label="Остановить ответ">■</button>
                 <button className="send" type="submit" disabled={!input.trim()||busy||playing||recording||!sid} aria-label="Отправить сообщение">↑</button>
               </div>
               <details className="voice-settings">
                 <summary>Настройки звука</summary>
-                <label>Голос <select value={voice} onChange={e=>setVoice(e.target.value)}><option value="">Без озвучивания</option>
+                <label>Голос <select value={voice} onChange={e=>{
+                  setVoice(e.target.value); localStorage.setItem(VOICE_PREFERENCE, e.target.value);
+                }}><option value="auto">Автоматически</option><option value="">Без озвучивания</option>
                   {(health?.voices ?? []).map(item=><option value={item} key={item}>{item==="ru"?"Русский":"English"}</option>)}
                 </select></label>
                 <label>Скорость <input type="range" min=".65" max="1.6" step=".05" value={speed} onChange={e=>setSpeed(+e.target.value)}/></label>

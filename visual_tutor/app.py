@@ -29,7 +29,7 @@ from .documents import MAX_DOCUMENT_BYTES, extract
 from .embedding import Embeddings
 from .llm import LlamaClient
 from .store import Store
-from .voice import MAX_PCM, Phrases, Voice
+from .voice import MAX_PCM, Phrases, Voice, select_voice
 
 LOG = logging.getLogger(__name__)
 
@@ -246,11 +246,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             worker = None
             voice = app.state.voice
             phrases = Phrases()
-            audible = request.voice in voice.describe()["voices"]
+            voice_name = None
             cues = []
             first_delta = None
             first_audio = None
             text = request.text.strip()
+            recognizing = audio is not None
 
             async def play():
                 nonlocal first_audio
@@ -260,7 +261,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await send({"type": "cue", "turn": turn_id, "cues": keys})
                         continue
                     try:
-                        wav = await asyncio.to_thread(voice.synthesize, phrase, request.voice)
+                        wav = await asyncio.to_thread(voice.synthesize, phrase, voice_name)
                         duration_ms = 0
                         if wav:
                             with wave.open(BytesIO(wav)) as sound:
@@ -292,7 +293,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             def apply(action):
                 cue = uuid4().hex
-                if not audible:
+                if not voice_name:
                     return store.board_action(sid, action, cue)
                 preview = ctx.board.apply(action)
                 action = action.model_copy(update={"expected_revision": ctx.board.revision})
@@ -316,9 +317,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if audio is not None:
                     text = await asyncio.to_thread(voice.transcribe, audio, request.language)
                 if not text:
-                    raise ValueError("Speech or text is empty")
+                    message = (
+                        "Речь не распознана. Проверьте микрофон и повторите."
+                        if recognizing
+                        else "Введите вопрос."
+                    )
+                    await send({"type": "error", "turn": turn_id, "message": message})
+                    return
+                recognizing = False
+                voice_name = select_voice(request.voice, text, voice.describe()["voices"])
                 await send({"type": "user", "turn": turn_id, "text": text})
-                if audible:
+                if voice_name:
                     worker = asyncio.create_task(play())
                 ctx = TurnContext(sid, app.state.model, store, store.board(sid), apply, app.state.embeddings)
                 with tracing_context(enabled=False):
@@ -333,9 +342,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             if event["type"] == "delta":
                                 if first_delta is None:
                                     first_delta = time.monotonic() - now
-                                if audible:
+                                if voice_name:
                                     await enqueue(phrases.feed(event["text"]))
-                            if event["type"] == "tool" and event["name"] == "board" and not audible:
+                            if event["type"] == "tool" and event["name"] == "board" and not voice_name:
                                 await send(
                                     {"type": "board", "turn": turn_id, "board": store.board(sid).model_dump()}
                                 )
@@ -367,13 +376,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 OSError,
                 RuntimeError,
             ) as exc:
+                if recognizing:
+                    message = "Не удалось распознать речь. Проверьте микрофон и повторите."
+                elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                    message = "Локальная модель не успела ответить. Попробуйте сократить запрос."
+                elif isinstance(exc, httpx.HTTPStatusError):
+                    LOG.warning("Model returned HTTP %s", exc.response.status_code)
+                    message = "Локальная модель отклонила запрос. Повторите реплику."
+                elif isinstance(exc, httpx.HTTPError):
+                    message = "Соединение с локальной моделью прервалось. Повторите реплику."
+                else:
+                    message = "Локальная модель не завершила ответ. Повторите запрос или сократите его."
                 LOG.warning("Tutor turn failed (%s)", type(exc).__name__)
                 pending.clear()
                 await send(
                     {
                         "type": "error",
                         "turn": turn_id,
-                        "message": "Не удалось завершить реплику. Проверьте локальную модель и настройки звука.",
+                        "message": message,
                     }
                 )
             finally:
@@ -440,6 +460,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         task = asyncio.create_task(run(data, audio))
                 except (TypeError, ValueError, AttributeError, KeyError):
                     await send({"type": "error", "message": "Некорректная команда сессии"})
+        except WebSocketDisconnect:
+            pass
         finally:
             await stop()
 

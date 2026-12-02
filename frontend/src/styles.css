@@ -130,6 +130,7 @@ input[type=range], input[type=checkbox] { accent-color:var(--purple); }
 select { background:var(--paper); border:1px solid var(--border); border-radius:6px; padding:4px; }
 textarea { resize:vertical; width:100%; max-height:150px; min-height:64px; border:1px solid #e2dce9; border-radius:8px; padding:10px; background:#fff; font-size:13px; }
 .composer-buttons { display:flex; align-items:center; gap:7px; margin-top:6px; }
+.composer-buttons kbd { margin-left:4px; font-size:.76em; opacity:.72; }
 .send { margin-left:auto; background:#6249ae; color:#fff; font-size:20px; font-weight:680; width:36px; height:34px; border-radius:8px; }
 .ghost { color:#655775; padding:7px 9px; border-radius:7px; }
 .ghost:hover { background:#f1ecf5; }

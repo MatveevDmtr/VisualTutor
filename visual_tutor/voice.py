@@ -10,6 +10,13 @@ MAX_PCM = 2 * SAMPLE_RATE * 90
 HOTWORDS = "attention self-attention softmax backpropagation PyTorch Qwen LoRA gradient descent flow matching"
 
 
+def select_voice(requested: str | None, text: str, available: list[str]) -> str | None:
+    if requested != "auto":
+        return requested if requested in available else None
+    preferred = "ru" if re.search(r"[А-Яа-яЁё]", text) else "en"
+    return preferred if preferred in available else next(iter(available), None)
+
+
 def pcm_wav(pcm: bytes) -> bytes:
     if not pcm or len(pcm) % 2 or len(pcm) > MAX_PCM:
         raise ValueError("PCM must be 16-bit mono, 16 kHz, up to 90 seconds")

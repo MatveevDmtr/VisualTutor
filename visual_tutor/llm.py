@@ -30,7 +30,7 @@ class LlamaClient:
             "messages": messages,
             "stream": True,
             "temperature": 0.35,
-            "max_tokens": 2200 if thinking else 1100,
+            "max_tokens": (4800 if thinking else 3200) if tools else (2200 if thinking else 1100),
             "chat_template_kwargs": {"enable_thinking": thinking},
         }
         if tools:

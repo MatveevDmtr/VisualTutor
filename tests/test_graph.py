@@ -38,6 +38,56 @@ class Model:
         return {"role": "assistant", "content": "Готово."}
 
 
+class InterruptedBoardModel:
+    async def complete(self, messages, tools, on_text, *, thinking):
+        tool_messages = [message for message in messages if message["role"] == "tool"]
+        if len(tool_messages) == 2:
+            on_text("Готово.")
+            return {"role": "assistant", "content": "Готово."}
+        if tool_messages:
+            previous_call = next(message for message in messages if message["role"] == "assistant")[
+                "tool_calls"
+            ][0]
+            assert isinstance(json.loads(previous_call["function"]["arguments"]), dict)
+            assert "error" in json.loads(tool_messages[0]["content"])
+            arguments = '{"op":"add","elements":[{"id":"q","kind":"rectangle","label":"Q"}]}'
+        else:
+            arguments = '{"op":"add","elements":[{"id":"q","kind":"rectangle","label":"'
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": f"board-{len(tool_messages)}",
+                    "type": "function",
+                    "function": {"name": "board", "arguments": arguments},
+                }
+            ],
+        }
+
+
+async def test_graph_recovers_from_truncated_board_arguments(tmp_path):
+    store = Store(tmp_path / "data.db")
+    sid = store.create("Attention")["id"]
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "graph.db")) as saver:
+        graph = build_graph(saver)
+        ctx = TurnContext(
+            sid,
+            InterruptedBoardModel(),
+            store,
+            Board(),
+            lambda action: store.board_action(sid, action, "attention"),
+        )
+        state = await graph.ainvoke(
+            {"text": "Нарисуй мне схему механизма внимания", "mode": "chat"},
+            {"configurable": {"thread_id": sid}},
+            context=ctx,
+        )
+        assert state["history"][-1]["content"] == "Готово."
+        assert store.board(sid).revision == 1
+        assert store.board(sid).elements["q"].label == "Q"
+
+
 async def test_graph_calls_board_tool_then_persists_visible_transcript(tmp_path):
     store = Store(tmp_path / "data.db")
     sid = store.create("Mathematics")["id"]

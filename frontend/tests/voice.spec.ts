@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("capture microphone PCM, transcribe and play local speech", async ({ page, request }) => {
+test("start the microphone with Alt+M and play a response with the default voice", async ({ page, request }) => {
   test.skip(!process.env.TUTOR_BROWSER_MIC_WAV, "Requires a 16 kHz mono PCM test recording");
   test.setTimeout(60_000);
   const created = await request.post("/api/sessions", { data: { title: "Browser voice verification" } });
@@ -13,19 +13,55 @@ test("capture microphone PCM, transcribe and play local speech", async ({ page, 
       const play = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function () {
         this.addEventListener("playing", () => {
-          document.documentElement.dataset.voicePlayback = "started";
+          if (this.currentSrc.length > 1000) document.documentElement.dataset.voicePlayback = "started";
         }, { once: true });
         return play.call(this);
       };
     }, id);
     await page.goto("/");
     await expect(page.getByText("Готов к уроку", { exact: true })).toBeVisible();
-    await page.getByText("Настройки звука", { exact: true }).click();
-    await page.getByRole("combobox", { name: /Голос/ }).selectOption("ru");
-    await page.getByRole("button", { name: /Микрофон/ }).click();
+    await expect(page.getByRole("button", { name: /Микрофон/ })).toBeEnabled();
+    await page.keyboard.press("Alt+m");
     await expect(page.getByRole("button", { name: /Завершить запись/ })).toBeVisible();
     await expect(page.getByText(/сколько будет (два|2) плюс (два|2)/i).first()).toBeVisible({ timeout: 25_000 });
     await expect(page.locator("html")).toHaveAttribute("data-voice-playback", "started", { timeout: 30_000 });
+    await page.getByRole("button", { name: "Остановить ответ" }).click();
+    await expect(page.getByText("Готов к уроку", { exact: true })).toBeVisible();
+  } finally {
+    await page.close();
+    await expect.poll(async () => (await request.delete(`/api/sessions/${id}`)).status()).toBe(204);
+  }
+});
+
+test("draw attention and retain the spoken answer when autoplay needs permission", async ({ page, request }) => {
+  test.skip(!process.env.TUTOR_BROWSER_MIC_WAV, "Requires the live speech-enabled deployment");
+  test.setTimeout(105_000);
+  const created = await request.post("/api/sessions", { data: { title: "Attention playback verification" } });
+  expect(created.status()).toBe(201);
+  const { id } = await created.json();
+  try {
+    await page.addInitScript((session) => {
+      localStorage.setItem("visual-tutor-session", session);
+      const play = HTMLMediaElement.prototype.play;
+      let blocked = false;
+      HTMLMediaElement.prototype.play = function () {
+        if (!blocked && this.src.length > 1000) {
+          blocked = true;
+          return Promise.reject(new DOMException("Test autoplay policy", "NotAllowedError"));
+        }
+        return play.call(this);
+      };
+    }, id);
+    await page.goto("/");
+    await expect(page.getByText("Готов к уроку", { exact: true })).toBeVisible();
+    const prompt = page.getByRole("textbox", { name: "Сообщение преподавателю" });
+    await prompt.fill("Нарисуй мне схему механизма внимания");
+    await prompt.press("Enter");
+    const play = page.getByRole("button", { name: "Воспроизвести звук" });
+    await expect(play).toBeVisible({ timeout: 75_000 });
+    await play.click();
+    await expect(page.getByRole("img", { name: "Объекты учебной доски" })).toBeVisible({ timeout: 20_000 });
+    expect(await page.locator("[data-object]").count()).toBeGreaterThan(4);
     await page.getByRole("button", { name: "Остановить ответ" }).click();
     await expect(page.getByText("Готов к уроку", { exact: true })).toBeVisible();
   } finally {
