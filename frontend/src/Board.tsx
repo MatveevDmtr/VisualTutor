@@ -1,0 +1,164 @@
+import { useEffect, useState } from "react";
+import katex from "katex";
+import "katex/dist/katex.min.css";
+import type { Board as Scene, Element } from "./types";
+
+function samples(el: Element): number[][] {
+  if (el.values.length) return el.values;
+  const { a = 1, b = 1, c = 0 } = el.parameters;
+  return Array.from({ length: 121 }, (_, i) => {
+    const x = i / 10 - 6;
+    return [x, el.simulation === "sine" || el.simulation === "pendulum"
+      ? a * Math.sin(b * x) + c : a * x * x + b * x + c];
+  });
+}
+
+function Plot({ el }: { el: Element }) {
+  const vals = samples(el).filter(row => row.length >= 2);
+  const a = Math.max(1, ...vals.map(([x]) => Math.abs(x)));
+  const b = Math.max(1, ...vals.map(([,y]) => Math.abs(y)));
+  const wx = el.width - 38, wy = el.height - 60;
+  const p = (x: number, y: number) => [el.width/2 + x/a*wx/2, 28 + wy/2 - y/b*wy/2];
+  const [originX, originY] = p(0, 0);
+  return <>
+    <rect width={el.width} height={el.height} rx={12} fill="#ffffff" stroke="#ddd8e6"/>
+    <path d={`M19 ${originY}H${el.width-19}M${originX} 28V${el.height-32}`} stroke="#9c94ac" />
+    {el.kind === "scatter_plot"
+      ? vals.map(([x,y],i) => <circle key={i} cx={p(x,y)[0]} cy={p(x,y)[1]} r={3.5} fill="#664fc6"/>)
+      : el.kind !== "coordinate_system" && <polyline points={vals.map(([x,y]) => p(x,y).join(",")).join(" ")}
+        fill="none" stroke={el.style.stroke} strokeWidth={2.5} />}
+    <text x={16} y={19} className="chart-label">{el.label || "График"}</text>
+    <text x={el.width-17} y={originY-5} textAnchor="end" className="axis-label">x</text>
+    <text x={originX+7} y={34} className="axis-label">y</text>
+  </>;
+}
+
+function Grid({ el }: { el: Element }) {
+  const rows = el.values;
+  const cols = Math.max(1, ...rows.map(row => row.length));
+  const w = el.width/cols, h = (el.height-30)/Math.max(1, rows.length);
+  const max = Math.max(1, ...rows.flat().map(Math.abs));
+  return <>
+    <text x={0} y={17} className="chart-label">{el.label || el.kind}</text>
+    {rows.map((row,i) => row.map((val,j) => <g key={i+":"+j}>
+      <rect x={j*w} y={22+i*h} width={w} height={h}
+        fill={el.kind === "heatmap" ? `hsl(252 62% ${93-54*Math.abs(val)/max}%)` : "#f2eef9"} stroke="#ffffff"/>
+      {w >= 26 && h >= 16 && <text x={(j+.5)*w} y={22+(i+.5)*h} textAnchor="middle"
+        dominantBaseline="central" fontSize={Math.min(16, h*.58)}
+        fill={el.kind==="heatmap" && Math.abs(val)/max>.7 ? "#fff" : "#30264e"}>{Number(val.toFixed(2))}</text>}
+    </g>))}
+  </>;
+}
+
+function VectorField({ el }: { el: Element }) {
+  const n = 8, w = el.width/n, h = (el.height-32)/n;
+  return <>
+    <rect width={el.width} height={el.height} fill="#faf8ff" rx={12} stroke="#ded8f0"/>
+    <text x={12} y={19} className="chart-label">{el.label || "Векторное поле"}</text>
+    {Array.from({length:n*n}, (_,i) => {
+      const cx = w*(i%n+.5), cy = 26+h*(Math.floor(i/n)+.5);
+      const [a,b] = el.values[i] ?? [-(cy-el.height/2), cx-el.width/2];
+      const norm = Math.max(1, Math.hypot(a,b));
+      return <line key={i} x1={cx} y1={cy} x2={cx+a/norm*w*.36} y2={cy+b/norm*h*.36}
+        stroke={el.style.stroke} markerEnd="url(#arrowhead)"/>;
+    })}
+  </>;
+}
+
+function Pendulum({ el }: { el: Element }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const start = performance.now();
+    let frame = 0;
+    const tick = (now: number) => { setElapsed((now-start)/1000); frame = requestAnimationFrame(tick); };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  const theta = (el.parameters.a ?? .7) * Math.cos(elapsed * Math.sqrt(9.81/Math.max(.1,el.parameters.b ?? 1)));
+  const x = el.width/2 + Math.sin(theta) * (el.height*.64);
+  const y = 36 + Math.cos(theta) * (el.height*.64);
+  return <>
+    <rect width={el.width} height={el.height} rx={12} fill="#fff" stroke="#ddd8e6"/>
+    <text x={15} y={20} className="chart-label">{el.label || "Математический маятник"}</text>
+    <line x1={el.width/2} y1={36} x2={x} y2={y} stroke={el.style.stroke} strokeWidth={3}/>
+    <circle cx={x} cy={y} r={10} fill="#6d54c2"/>
+  </>;
+}
+
+function ObjectNode({ el, elements }: { el: Element; elements: Scene["elements"] }) {
+  if (!el.visible) return null;
+  if (el.kind === "connector" || el.kind === "graph_edge") {
+    const from = el.source ? elements[el.source] : null, to = el.target ? elements[el.target] : null;
+    if (!from?.visible || !to?.visible) return null;
+    const x1=from.x+from.width/2, y1=from.y+from.height/2, x2=to.x+to.width/2, y2=to.y+to.height/2;
+    return <g><line x1={x1} y1={y1} x2={x2} y2={y2} stroke={el.style.stroke} strokeWidth={2}
+      markerEnd="url(#arrowhead)"/><text x={(x1+x2)/2} y={(y1+y2)/2-6} className="axis-label">{el.label}</text></g>;
+  }
+  let shape;
+  const opts = { fill: el.style.fill, stroke: el.style.stroke, strokeWidth: 1.8 };
+  if (el.simulation === "pendulum") shape = <Pendulum el={el}/>;
+  else if (["function_plot","scatter_plot","coordinate_system"].includes(el.kind)) shape=<Plot el={el}/>;
+  else if (["matrix","tensor","heatmap"].includes(el.kind)) shape=<Grid el={el}/>;
+  else if (el.kind === "vector_field") shape=<VectorField el={el}/>;
+  else if (el.kind === "equation") {
+    const html = katex.renderToString(el.label, {throwOnError:false, trust:false, maxExpand:200});
+    shape=<foreignObject width={el.width} height={el.height}>
+      <div className="board-equation" dangerouslySetInnerHTML={{__html:html}}/>
+    </foreignObject>;
+  } else if (["text","legend","annotation"].includes(el.kind)) {
+    shape=<foreignObject width={el.width} height={el.height}><div className={`board-label ${el.kind}`}>{el.label}</div></foreignObject>;
+  } else {
+    shape=<>
+      {["circle","graph_node"].includes(el.kind)
+        ? <ellipse cx={el.width/2} cy={el.height/2} rx={el.width/2} ry={el.height/2} {...opts}/>
+        : el.kind==="arrow" ? <line x1={0} y1={el.height/2} x2={el.width-5} y2={el.height/2}
+            stroke={el.style.stroke} strokeWidth={2} markerEnd="url(#arrowhead)"/>
+        : <rect width={el.width} height={el.height} rx={el.kind==="neural_network_layer" ? 18 : 10} {...opts}
+            fillOpacity={el.kind==="group" ? .15 : 1} strokeDasharray={el.kind==="group" ? "4 5" : undefined}/>}
+      <foreignObject width={el.width} height={el.height}>
+        <div className="object-label">{el.label || (el.kind==="image" ? "Изображение" : "")}</div>
+      </foreignObject>
+    </>;
+  }
+  return <g transform={`translate(${el.x} ${el.y})`} data-object={el.id}>
+    <g className={`${el.highlighted?"highlighted":""} ${el.animation || ""}`}>{shape}</g>
+  </g>;
+}
+
+export function Whiteboard({ board, scale, add, disabled, onParameter }: {
+  board: Scene; scale: number; add: () => void; disabled: boolean;
+  onParameter: (el: Element, key: string, value: number) => void;
+}) {
+  const entries = Object.values(board.elements);
+  const sim = entries.find(el=>el.simulation);
+  return <>
+    <div className="board-scroll">
+      {entries.length ? <svg className="scene" viewBox="0 0 960 650" aria-label="Объекты учебной доски"
+        style={{width:`${scale}%`, minWidth:`${scale}%`}}>
+        <defs><marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+          <path d="M0 0L7 3.5L0 7Z" fill="#665284"/>
+        </marker></defs>
+        {entries.filter(e=>["connector","graph_edge"].includes(e.kind)).map(el => <ObjectNode key={el.id} el={el} elements={board.elements}/>)}
+        {entries.filter(e=>!["connector","graph_edge"].includes(e.kind)).map(el => <ObjectNode key={el.id} el={el} elements={board.elements}/>)}
+      </svg> : <div className="empty-board">
+        <div className="empty-orbit" aria-hidden="true">
+          <svg viewBox="0 0 100 82"><g fill="none" stroke="currentColor" strokeWidth="1.5">
+            <ellipse cx="50" cy="41" rx="35" ry="15" transform="rotate(-28 50 41)"/>
+            <ellipse cx="50" cy="41" rx="35" ry="15" transform="rotate(28 50 41)"/>
+          </g><circle cx="50" cy="41" r="5" fill="currentColor"/><circle cx="73" cy="21" r="3" fill="currentColor"/></svg>
+        </div>
+        <h2>Идеи появятся здесь</h2>
+        <p>Попросите преподавателя нарисовать схему, формулу или интерактивный график.</p>
+        <button className="outline" onClick={add} disabled={disabled}>Добавить синусоиду</button>
+      </div>}
+    </div>
+    {sim && <div className="parameter-dock">
+      <div><strong>{sim.label || "Симуляция"}</strong><small>Параметры</small></div>
+      <label>Амплитуда <input aria-label="Амплитуда" type="range" min=".1" max="4" step=".1"
+        defaultValue={sim.parameters.a ?? 1} key={sim.id + (sim.parameters.a ?? 1)} disabled={disabled}
+        onChange={(e)=>onParameter(sim,"a",Number(e.target.value))}/></label>
+      <output>{(sim.parameters.a ?? 1).toFixed(1)}</output>
+    </div>}
+  </>;
+}

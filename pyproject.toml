@@ -1,0 +1,30 @@
+[project]
+name = "visual-tutor"
+version = "0.1.0"
+description = "Local multimodal tutor with a persistent teaching board"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.34,<1",
+  "httpx>=0.28,<1",
+  "langgraph>=1.0,<2",
+  "langgraph-checkpoint-sqlite>=3,<4",
+  "pypdf>=6,<7",
+  "pydantic-settings>=2.8,<3",
+]
+
+[project.optional-dependencies]
+voice = ["faster-whisper>=1.2,<2", "piper-tts>=1.4,<2"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.26,<2", "ruff>=0.11,<1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
