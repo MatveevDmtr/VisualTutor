@@ -49,13 +49,14 @@ function App() {
   const [autoStop, setAutoStop] = useState(true);
   const [busy, setBusy] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [focus, setFocus] = useState<string | null>(null);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [notice, setNotice] = useState("");
   const [uploading, setUploading] = useState(false);
   const ws = useRef<WebSocket|null>(null);
   const player = useRef<HTMLAudioElement|null>(null);
   const audio = useRef<{ play: () => void; release: () => void } | null>(null);
-  const audioQueue = useRef<Pick<Event, "wav" | "clip" | "turn">[]>([]);
+  const audioQueue = useRef<Pick<Event, "wav" | "clip" | "turn" | "focus">[]>([]);
   const activeTurn = useRef<string | null>(null);
   const micSetup = useRef<object | null>(null);
   const microphone = useRef(toggleRecording);
@@ -110,6 +111,7 @@ function App() {
     audio.current = null;
     setPlaying(false);
     setAudioBlocked(false);
+    setFocus(null);
   }
 
   function enableAudio() {
@@ -138,6 +140,8 @@ function App() {
     a.playbackRate = preferences.current.speed;
     function release() {
       a.onplaying = null;
+      a.onwaiting = null;
+      a.onpause = null;
       a.onended = null;
       a.onerror = null;
       a.pause();
@@ -147,6 +151,7 @@ function App() {
         release();
         audio.current = null;
         setAudioBlocked(false);
+        setFocus(null);
         if (clipId) signal({type:"audio_finished", turn, clip:clipId});
         playNext();
       }
@@ -164,8 +169,12 @@ function App() {
       });
     }
     a.onplaying = () => {
-      if (a.currentSrc !== source) return;
+      if (audio.current !== clip || a.currentSrc !== source) return;
       setAudioBlocked(false);
+      setFocus(next.focus ?? null);
+    };
+    a.onwaiting = a.onpause = () => {
+      if (audio.current === clip) setFocus(null);
     };
     a.onended = finish;
     a.onerror = unavailable;
@@ -244,7 +253,7 @@ function App() {
           setBoard(old => next.revision >= old.revision ? next : old);
         }
         if (e.type === "audio" && e.wav) {
-          audioQueue.current.push({ wav: e.wav, clip: e.clip, turn: e.turn });
+          audioQueue.current.push({ wav: e.wav, clip: e.clip, turn: e.turn, focus: e.focus });
           playNext();
         }
         if (e.type === "cancelled" || e.type === "done" || e.type === "error") {
@@ -484,7 +493,7 @@ function App() {
             </div>
           </header>
           <div className="board-area">
-            <Whiteboard board={board} scale={zoom} disabled={!sid||busy||playing} onParameter={parameter}
+            <Whiteboard board={board} focus={focus} scale={zoom} disabled={!sid||busy||playing} onParameter={parameter}
               add={()=>void patchBoard({op:"add",expected_revision:board.revision,elements:[{
                 id:"sine-"+crypto.randomUUID(),kind:"function_plot",label:"Синусоида",x:130,y:110,width:650,height:330,
                 simulation:"sine",parameters:{a:1,b:1,c:0},style:{fill:"#eee9fa",stroke:"#6c53c1"},

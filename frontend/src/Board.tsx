@@ -93,7 +93,7 @@ function edgeDistance(el: Element, dx: number, dy: number) {
   return Math.min(el.width / (2 * Math.abs(dx)), el.height / (2 * Math.abs(dy)));
 }
 
-function ObjectNode({ el, elements }: { el: Element; elements: Scene["elements"] }) {
+function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["elements"]; focused: boolean }) {
   if (!el.visible) return null;
   if (el.kind === "connector" || el.kind === "graph_edge") {
     const from = el.source ? elements[el.source] : null, to = el.target ? elements[el.target] : null;
@@ -104,7 +104,10 @@ function ObjectNode({ el, elements }: { el: Element; elements: Scene["elements"]
     if (!dx && !dy) return null;
     const start = edgeDistance(from, dx, dy), end = edgeDistance(to, dx, dy) + 3 / Math.hypot(dx, dy);
     const x1 = cx + start * dx, y1 = cy + start * dy, x2 = tx - end * dx, y2 = ty - end * dy;
-    return <g data-object={el.id}><line x1={x1} y1={y1} x2={x2} y2={y2} stroke={el.style.stroke} strokeWidth={2}
+    return <g data-object={el.id}>
+      {focused && <line data-narration-focus={el.id} aria-hidden="true" className="narration-edge"
+        x1={x1} y1={y1} x2={x2} y2={y2}/>}
+      <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={el.style.stroke} strokeWidth={2}
       markerEnd="url(#arrowhead)"/><text x={(x1+x2)/2} y={(y1+y2)/2-6} className="axis-label">{el.label}</text></g>;
   }
   let shape;
@@ -135,11 +138,17 @@ function ObjectNode({ el, elements }: { el: Element; elements: Scene["elements"]
   }
   return <g transform={`translate(${el.x} ${el.y})`} data-object={el.id}>
     <g className={`${el.highlighted?"highlighted":""} ${el.animation || ""}`}>{shape}</g>
+    {focused && <g data-narration-focus={el.id} className="narration-focus" aria-hidden="true">
+      {el.kind === "circle" || el.kind === "graph_node"
+        ? <ellipse className="narration-outline" cx={el.width/2} cy={el.height/2} rx={el.width/2+7} ry={el.height/2+7}/>
+        : <rect className="narration-outline" x={-7} y={-7} width={el.width+14} height={el.height+14} rx={14}/>}
+      <circle className="narration-pointer" cx={-7} cy={el.height/2} r={6}/>
+    </g>}
   </g>;
 }
 
-export function Whiteboard({ board, scale, add, disabled, onParameter }: {
-  board: Scene; scale: number; add: () => void; disabled: boolean;
+export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: {
+  board: Scene; focus: string | null; scale: number; add: () => void; disabled: boolean;
   onParameter: (el: Element, key: string, value: number) => void;
 }) {
   const entries = Object.values(board.elements);
@@ -156,8 +165,12 @@ export function Whiteboard({ board, scale, add, disabled, onParameter }: {
         <defs><marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
           <path d="M0 0L7 3.5L0 7Z" fill="#665284"/>
         </marker></defs>
-        {entries.filter(e=>["connector","graph_edge"].includes(e.kind)).map(el => <ObjectNode key={el.id} el={el} elements={board.elements}/>)}
-        {entries.filter(e=>!["connector","graph_edge"].includes(e.kind)).map(el => <ObjectNode key={el.id} el={el} elements={board.elements}/>)}
+        {entries.filter(e=>["connector","graph_edge"].includes(e.kind)).map(el => (
+          <ObjectNode key={el.id} el={el} elements={board.elements} focused={el.id === focus}/>
+        ))}
+        {entries.filter(e=>!["connector","graph_edge"].includes(e.kind)).map(el => (
+          <ObjectNode key={el.id} el={el} elements={board.elements} focused={el.id === focus}/>
+        ))}
       </svg> : <div className="empty-board">
         <div className="empty-orbit" aria-hidden="true">
           <svg viewBox="0 0 100 82"><g fill="none" stroke="currentColor" strokeWidth="1.5">

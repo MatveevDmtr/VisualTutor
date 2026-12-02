@@ -3,7 +3,7 @@ from io import BytesIO
 
 import pytest
 
-from visual_tutor.voice import Phrases, normalize, pcm_wav
+from visual_tutor.voice import normalize, pcm_wav
 
 
 def test_pcm_format_and_bounds():
@@ -19,11 +19,7 @@ def test_pcm_format_and_bounds():
         pcm_wav(b"\0")
 
 
-def test_sentence_boundaries_and_markdown():
-    phrases = Phrases()
-    assert phrases.feed("Площадь круга") == []
-    assert phrases.feed(" равна π r². Далее ") == ["Площадь круга равна π r²."]
-    assert phrases.finish() == ["Далее"]
+def test_normalize_markdown_keeps_speakable_math():
     assert "пи" in normalize("**Площадь:** $π r^2$.\n```json\nignore\n```")
     assert "ignore" not in normalize("```mermaid\ngraph TD\n```\nВот схема.")
 
@@ -35,13 +31,6 @@ def test_speaks_nested_attention_formula_and_stresses_token_inflections():
     assert "делённое на корень из дэ с индексом ка" in text
     assert "софтма́кс" in text
     assert "\\" not in text
-
-
-def test_math_block_stays_together_across_stream_breaks():
-    phrases = Phrases()
-    assert phrases.feed("Считаем $$\\frac{QK^T}{\n") == []
-    assert phrases.feed("  \\sqrt{d_k}}$$. Далее") == ["Считаем $$\\frac{QK^T}{\n  \\sqrt{d_k}}$$."]
-    assert phrases.finish() == ["Далее"]
 
 
 def test_math_preserves_inequality_absolute_value_and_root_scope():

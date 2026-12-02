@@ -1,7 +1,8 @@
+import json
+
 from fastapi.testclient import TestClient
 
 from visual_tutor.app import create_app
-from visual_tutor.board import BoardAction
 from visual_tutor.config import Settings
 from visual_tutor.voice import pcm_wav
 
@@ -29,55 +30,84 @@ def test_session_document_and_origin(tmp_path):
         assert client.get(f"/api/sessions/{sid}").status_code == 404
 
 
-def test_board_is_saved_without_audio_playback_and_survives_cancel(tmp_path):
-    class Graph:
-        async def astream(self, *_args, context, **_kwargs):
-            context.board = context.apply(
-                BoardAction.model_validate({"op": "add", "elements": [{"id": "note", "kind": "text"}]})
-            )
-            yield {"type": "board", "board": context.board.model_dump()}
-            yield {"type": "tool", "name": "board", "result": {"revision": context.board.revision}}
-            yield {"type": "delta", "text": "Вот схема. Проверьте подписи."}
-
+def test_narration_uses_completed_answer_and_valid_board_targets(tmp_path):
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
-        app.state.graph = Graph()
-        app.state.voice = StubVoice()
+        voice = StubVoice()
+        model = StubModel([
+            {"text": "Запрос похож на вопрос к библиотекарю.", "focus": 1},
+            {"text": "Вес показывает пользу найденного материала.", "focus": 999},
+        ], draw=True)
+        app.state.model = model
+        app.state.voice = voice
         sid = client.post("/api/sessions", json={"title": "Audio and board"}).json()["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
-            ws.send_json({"type": "turn", "text": "Draw a diagram", "voice": "ru", "audio_flow": True})
+            ws.send_json({"type": "turn", "text": "Объясни внимание", "voice": "ru", "audio_flow": True})
             events = []
             while (event := ws.receive_json())["type"] != "done":
                 events.append(event)
                 assert event["type"] != "error", event
             kinds = [event["type"] for event in events]
             assert "board" in kinds and kinds.index("board") < kinds.index("audio")
+            assert max(i for i, kind in enumerate(kinds) if kind == "delta") < kinds.index("audio")
+            audio = [event for event in events if event["type"] == "audio"]
+            assert [clip.get("focus") for clip in audio] == ["note", None]
+            assert voice.synthesized == [segment["text"] for segment in model.segments]
+            assert model.written_answer in model.narration_input
             assert app.state.store.board(sid).revision == 1
             ws.send_json({"type": "cancel"})
             assert ws.receive_json()["type"] == "cancelled"
-        assert "note" in app.state.store.board(sid).elements
+        snapshot = client.get(f"/api/sessions/{sid}").json()
+        assert snapshot["board"]["elements"]["note"]["highlighted"] is False
+        assert snapshot["messages"][-1]["content"] == model.written_answer
 
 
 class StubVoice:
-    synthesized = 0
+    def __init__(self):
+        self.synthesized = []
 
     def describe(self):
         return {"input": False, "voices": ["ru"]}
 
-    def synthesize(self, *_args):
-        self.synthesized += 1
+    def synthesize(self, text, _name):
+        self.synthesized.append(text)
         return pcm_wav(bytes(640))
 
 
-def test_long_audio_uses_a_bounded_window_and_finishes_after_acknowledgements(tmp_path):
-    class Graph:
-        async def astream(self, *_args, **_kwargs):
-            yield {"type": "delta", "text": "Следующая фраза. " * 25}
+class StubModel:
+    written_answer = r"Веса задают вклад каждого значения. Формула \(p_{\text{model}}\)."
 
+    def __init__(self, segments=None, *, draw=False):
+        self.segments = segments
+        self.draw = draw
+        self.narration_input = None
+
+    async def complete(self, messages, tools, on_text, *, response_schema=None, thinking=False):
+        if response_schema:
+            self.narration_input = json.loads(messages[-1]["content"])["answer"]
+            if self.segments is None:
+                raise ValueError("malformed narration")
+            return {"role": "assistant", "content": json.dumps({"segments": self.segments})}
+        if self.draw and not any(item["role"] == "tool" for item in messages):
+            return {
+                "role": "assistant", "content": "", "tool_calls": [{
+                    "type": "function", "id": "board-call",
+                    "function": {"name": "board", "arguments": json.dumps({"op": "add", "elements": [
+                        {"id": "note", "kind": "rectangle", "label": "Запрос"},
+                    ]})},
+                }],
+            }
+        on_text(self.written_answer[:23])
+        on_text(self.written_answer[23:])
+        return {"role": "assistant", "content": self.written_answer}
+
+
+def test_narration_audio_keeps_the_two_clip_window(tmp_path):
+    segments = [{"text": f"Следующая фраза номер {i}.", "focus": 0} for i in range(5)]
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         voice = StubVoice()
-        app.state.graph = Graph()
+        app.state.model = StubModel(segments)
         app.state.voice = voice
         sid = client.post("/api/sessions", json={"title": "Long audio"}).json()["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
@@ -89,7 +119,7 @@ def test_long_audio_uses_a_bounded_window_and_finishes_after_acknowledgements(tm
                 if event["type"] == "audio":
                     clips.append(event)
             assert all(clip.get("clip") for clip in clips)
-            assert voice.synthesized == 2
+            assert len(voice.synthesized) == 2
 
             seen = set()
             while clips:
@@ -97,9 +127,34 @@ def test_long_audio_uses_a_bounded_window_and_finishes_after_acknowledgements(tm
                 assert clip["clip"] not in seen
                 seen.add(clip["clip"])
                 ws.send_json({"type": "audio_finished", "turn": clip["turn"], "clip": clip["clip"]})
-                if len(seen) + len(clips) < 25:
+                if len(seen) + len(clips) < len(segments):
                     event = ws.receive_json()
                     assert event["type"] == "audio", event
                     clips.append(event)
-            assert len(seen) == 25
+            assert len(seen) == len(segments)
             assert ws.receive_json()["type"] == "done"
+
+
+def test_narration_failure_preserves_text_and_muted_turn_does_not_request_narration(tmp_path):
+    app = create_app(Settings(data_dir=tmp_path))
+    with TestClient(app) as client:
+        model = StubModel()
+        voice = StubVoice()
+        app.state.model = model
+        app.state.voice = voice
+        sid = client.post("/api/sessions", json={"title": "Narration failure"}).json()["id"]
+        with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
+            for settings, expected in [({}, []), ({"voice": "ru"}, ["voice_error"])]:
+                ws.send_json({"type": "turn", "text": "Кратко о весах", **settings})
+                remaining = []
+                while (event := ws.receive_json())["type"] != "done":
+                    assert event["type"] != "error", event
+                    if event["type"] not in {"status", "user", "delta"}:
+                        remaining.append(event["type"])
+                assert remaining == expected
+                assert bool(model.narration_input) == bool(settings)
+                assert not voice.synthesized
+        snapshot = client.get(f"/api/sessions/{sid}").json()
+        assert [msg["content"] for msg in snapshot["messages"] if msg["role"] == "assistant"] == [
+            model.written_answer, model.written_answer,
+        ]

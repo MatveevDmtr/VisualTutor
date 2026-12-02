@@ -14,6 +14,7 @@ export type Health = { ok: boolean; model: string; input: boolean; voices: strin
 export type Event = {
   type: string; turn?: string; text?: string; message?: string; board?: Board;
   wav?: string; clip?: string; duration_ms?: number;
+  focus?: string | null;
 };
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {

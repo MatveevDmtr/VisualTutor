@@ -3,8 +3,6 @@
 import re
 from collections import deque
 
-MATH_DELIMITERS = {"$$": "$$", "$": "$", r"\(": r"\)", r"\[": r"\]"}
-MATH_MARK = r"(?<!\\)\$\$?|\\[()\[\]]"
 MATH_SPAN = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]|(?<!\\)\$\$(.*?)\$\$|(?<!\\)\$([^$\n]+)\$", re.DOTALL)
 MATH_TOKEN = re.compile(r"\\[A-Za-z]+|\d+(?:\.\d+)?|[A-Z](?![a-z])|[A-Za-z]+|[А-Яа-яЁё]+|\S")
 NUMBER = re.compile(r"\b(\d+)[.,](\d+)\b")

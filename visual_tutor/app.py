@@ -28,8 +28,9 @@ from .config import Settings
 from .documents import MAX_DOCUMENT_BYTES, extract
 from .embedding import Embeddings
 from .llm import LlamaClient
+from .narration import narrate
 from .store import Store
-from .voice import MAX_PCM, Phrases, Voice, select_voice
+from .voice import MAX_PCM, Voice, select_voice
 
 LOG = logging.getLogger(__name__)
 
@@ -243,24 +244,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async def run(request: Turn, audio: bytes | None):
             nonlocal audio_window
             turn_id, now = request.request_id or uuid4().hex, time.monotonic()
-            # Text is limited by the model's token/round budgets. WAV is produced only when a slot is free.
-            queue: asyncio.Queue[str | None] = asyncio.Queue()
+            # Synthesize a clip only when there is room in the playback window.
             slots = asyncio.Semaphore(2)
             outstanding: set[str] = set()
             if request.audio_flow:
                 audio_window = turn_id, slots, outstanding
-            worker = None
             voice = app.state.voice
-            phrases = Phrases()
             voice_name = None
             first_delta = None
             first_audio = None
             text = request.text.strip()
             recognizing = audio is not None
 
-            async def play():
+            async def play(narration: list[tuple[str, str | None]]):
                 nonlocal first_audio
-                while (phrase := await queue.get()) is not None:
+                for phrase, focus in narration:
                     if request.audio_flow:
                         await slots.acquire()
                     try:
@@ -292,6 +290,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 "clip": clip,
                                 "wav": base64.b64encode(wav).decode("ascii"),
                                 "duration_ms": duration_ms,
+                                "focus": focus,
                             }
                         )
                     elif request.audio_flow:
@@ -299,10 +298,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             def apply(action):
                 return store.board_action(sid, action, uuid4().hex)
-
-            def enqueue(items: list[str]):
-                for item in items:
-                    queue.put_nowait(item)
 
             try:
                 await send(
@@ -325,27 +320,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 recognizing = False
                 voice_name = select_voice(request.voice, text, voice.describe()["voices"])
                 await send({"type": "user", "turn": turn_id, "text": text})
-                if voice_name:
-                    worker = asyncio.create_task(play())
-                ctx = TurnContext(sid, app.state.model, store, store.board(sid), apply, app.state.embeddings)
+                initial_board = store.board(sid)
+                ctx = TurnContext(sid, app.state.model, store, initial_board, apply, app.state.embeddings)
+                config = graph_config(sid)
                 with tracing_context(enabled=False):
                     async with asyncio.timeout(180):
                         async for event in app.state.graph.astream(
                             {"text": text, "mode": request.mode, "thinking": request.thinking},
-                            graph_config(sid),
+                            config,
                             context=ctx,
                             stream_mode="custom",
                         ):
                             await send(event | {"turn": turn_id})
-                            if event["type"] == "delta":
-                                if first_delta is None:
-                                    first_delta = time.monotonic() - now
-                                if voice_name:
-                                    enqueue(phrases.feed(event["text"]))
-                if worker:
-                    enqueue(phrases.finish())
-                    queue.put_nowait(None)
-                    await worker
+                            if event["type"] == "delta" and first_delta is None:
+                                first_delta = time.monotonic() - now
+                    if voice_name:
+                        await send({"type": "status", "turn": turn_id, "text": "Готовлю устное объяснение"})
+                        snapshot = await app.state.graph.aget_state(config)
+                        answer = snapshot.values["history"][-1]["content"]
+                        try:
+                            async with asyncio.timeout(45):
+                                narration = await narrate(ctx.model, text, answer, voice_name, initial_board, ctx.board)
+                        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+                            LOG.warning("Local narration failed (%s)", type(exc).__name__)
+                            await send({
+                                "type": "voice_error",
+                                "turn": turn_id,
+                                "message": "Не удалось подготовить устное объяснение. Ответ доступен в диалоге.",
+                            })
+                        else:
+                            await play(narration)
                 await send(
                     {
                         "type": "done",
@@ -388,10 +392,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     }
                 )
             finally:
-                if worker and not worker.done():
-                    worker.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await worker
                 audio_window = None
                 release()
 

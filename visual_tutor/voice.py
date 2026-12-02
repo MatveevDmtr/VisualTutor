@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 
-from .speech_text import MATH_DELIMITERS, MATH_MARK, MATH_SPAN, normalize
+from .speech_text import normalize
 
 SAMPLE_RATE = 16_000
 MAX_PCM = 2 * SAMPLE_RATE * 90
@@ -31,59 +31,6 @@ def pcm_wav(pcm: bytes) -> bytes:
         wav.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
         wav.writeframes(pcm)
     return buffer.getvalue()
-
-
-class Phrases:
-    def __init__(self):
-        self.tail = ""
-        self.fence = None
-        self.marker = ""
-
-    def feed(self, text: str) -> list[str]:
-        # Retain up to two fence characters when a delimiter crosses stream events.
-        text = self.marker + text
-        self.marker = ""
-        trailing = re.search(r"(?<!\x60)\x60{1,2}$|(?<!~)~{1,2}$", text)
-        if trailing:
-            self.marker = trailing.group()
-            text = text[: trailing.start()]
-        for part in re.split(r"(\x60\x60\x60|~~~)", text):
-            if part == self.fence:
-                self.fence = None
-            elif part in ("\x60\x60\x60", "~~~") and self.fence is None:
-                self.fence = part
-            elif self.fence is None:
-                self.tail += part
-        result = []
-        start = 0
-        closing = None
-        for match in re.finditer(rf"(?P<math>{MATH_MARK})|[.!?…]\s+(?=\S)|\n[ \t]*(?=\S)", self.tail):
-            mark = match["math"]
-            if mark:
-                if mark == closing:
-                    closing = None
-                elif closing is None:
-                    closing = MATH_DELIMITERS.get(mark)
-            elif closing is None:
-                phrase = self.tail[start : match.start() + 1].strip()
-                if phrase:
-                    result.append(phrase)
-                start = match.end()
-        self.tail = self.tail[start:]
-        if len(self.tail) > 320 and closing is None:
-            split = self.tail.rfind(" ", 140, 320)
-            split = 320 if split < 0 else split
-            for formula in MATH_SPAN.finditer(self.tail):
-                if formula.start() < split < formula.end():
-                    split = formula.end()
-                    break
-            result.append(self.tail[:split].strip())
-            self.tail = self.tail[split:].lstrip()
-        return result
-
-    def finish(self) -> list[str]:
-        tail, self.tail = self.tail.strip(), ""
-        return [tail] if tail else []
 
 
 class Voice:
