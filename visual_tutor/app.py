@@ -45,6 +45,7 @@ class Turn(BaseModel):
     voice: str | None = Field(default=None, max_length=40)
     language: Literal["ru", "en"] | None = None
     request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    audio_flow: bool = False
 
 
 def origin_allowed(origin: str | None, host: str | None) -> bool:
@@ -65,7 +66,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         store = Store(cfg.data_dir / "tutor.sqlite3")
         voices = {k: p for k, p in {"ru": cfg.tts_ru, "en": cfg.tts_en}.items() if p}
-        app.state.voice = Voice(cfg.stt_model, voices, cfg.stt_device)
+        app.state.voice = Voice(cfg.stt_model, voices, cfg.stt_device, silero_url=cfg.silero_url)
         app.state.store = store
         app.state.embeddings = Embeddings(cfg.embedding_model) if cfg.embedding_model else None
         app.state.active = {}
@@ -219,7 +220,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         task = None
         pcm = bytearray()
         recording = False
-        pending: dict[str, BoardAction] = {}
+        audio_window: tuple[str, asyncio.Semaphore, set[str]] | None = None
         owner = object()
 
         async def send(event: dict):
@@ -231,7 +232,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         async def stop():
             nonlocal task
-            pending.clear()
             if task:
                 if not task.done():
                     task.cancel()
@@ -241,13 +241,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             release()
 
         async def run(request: Turn, audio: bytes | None):
+            nonlocal audio_window
             turn_id, now = request.request_id or uuid4().hex, time.monotonic()
-            queue: asyncio.Queue[tuple[str | None, list[str]] | None] = asyncio.Queue(maxsize=5)
+            # Text is limited by the model's token/round budgets. WAV is produced only when a slot is free.
+            queue: asyncio.Queue[str | None] = asyncio.Queue()
+            slots = asyncio.Semaphore(2)
+            outstanding: set[str] = set()
+            if request.audio_flow:
+                audio_window = turn_id, slots, outstanding
             worker = None
             voice = app.state.voice
             phrases = Phrases()
             voice_name = None
-            cues = []
             first_delta = None
             first_audio = None
             text = request.text.strip()
@@ -255,11 +260,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             async def play():
                 nonlocal first_audio
-                while (item := await queue.get()) is not None:
-                    phrase, keys = item
-                    if phrase is None:
-                        await send({"type": "cue", "turn": turn_id, "cues": keys})
-                        continue
+                while (phrase := await queue.get()) is not None:
+                    if request.audio_flow:
+                        await slots.acquire()
                     try:
                         wav = await asyncio.to_thread(voice.synthesize, phrase, voice_name)
                         duration_ms = 0
@@ -272,39 +275,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             {
                                 "type": "voice_error",
                                 "turn": turn_id,
-                                "message": "Local speech synthesis failed",
+                                "message": "Не удалось озвучить фрагмент. Текст доступен в диалоге.",
                             }
                         )
                         wav = b""
                     if wav:
                         if first_audio is None:
                             first_audio = time.monotonic() - now
+                        clip = uuid4().hex
+                        if request.audio_flow:
+                            outstanding.add(clip)
                         await send(
                             {
                                 "type": "audio",
                                 "turn": turn_id,
-                                "cues": keys,
+                                "clip": clip,
                                 "wav": base64.b64encode(wav).decode("ascii"),
                                 "duration_ms": duration_ms,
                             }
                         )
-                    elif keys:
-                        await send({"type": "cue", "turn": turn_id, "cues": keys})
+                    elif request.audio_flow:
+                        slots.release()
 
             def apply(action):
-                cue = uuid4().hex
-                if not voice_name:
-                    return store.board_action(sid, action, cue)
-                preview = ctx.board.apply(action)
-                action = action.model_copy(update={"expected_revision": ctx.board.revision})
-                pending[cue] = action
-                cues.append(cue)
-                return preview
+                return store.board_action(sid, action, uuid4().hex)
 
-            async def enqueue(items: list[str]):
+            def enqueue(items: list[str]):
                 for item in items:
-                    await queue.put((item, cues.copy()))
-                    cues.clear()
+                    queue.put_nowait(item)
 
             try:
                 await send(
@@ -343,16 +341,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 if first_delta is None:
                                     first_delta = time.monotonic() - now
                                 if voice_name:
-                                    await enqueue(phrases.feed(event["text"]))
-                            if event["type"] == "tool" and event["name"] == "board" and not voice_name:
-                                await send(
-                                    {"type": "board", "turn": turn_id, "board": store.board(sid).model_dump()}
-                                )
+                                    enqueue(phrases.feed(event["text"]))
                 if worker:
-                    await enqueue(phrases.finish())
-                    if cues:
-                        await queue.put((None, cues.copy()))
-                    await queue.put(None)
+                    enqueue(phrases.finish())
+                    queue.put_nowait(None)
                     await worker
                 await send(
                     {
@@ -388,7 +380,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 else:
                     message = "Локальная модель не завершила ответ. Повторите запрос или сократите его."
                 LOG.warning("Tutor turn failed (%s)", type(exc).__name__)
-                pending.clear()
                 await send(
                     {
                         "type": "error",
@@ -401,8 +392,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     worker.cancel()
                     with suppress(asyncio.CancelledError):
                         await worker
-                if not pending:
-                    release()
+                audio_window = None
+                release()
 
         try:
             while True:
@@ -433,15 +424,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await stop()
                         recording = True
                         pcm.clear()
-                    elif kind == "cue_played":
-                        key = event.get("cue")
-                        if pending and key == next(iter(pending)):
-                            action = pending[key]
-                            board = store.board_action(sid, action, key)
-                            del pending[key]
-                            if not pending and task and task.done():
-                                release()
-                            await send({"type": "board", "board": board.model_dump()})
+                    elif kind == "audio_finished" and audio_window:
+                        audio_turn, slots, outstanding = audio_window
+                        clip = event.get("clip")
+                        if event.get("turn") == audio_turn and isinstance(clip, str) and clip in outstanding:
+                            outstanding.remove(clip)
+                            slots.release()
                     elif kind in ("turn", "audio_end"):
                         if sid in app.state.active or (task and not task.done()):
                             await send({"type": "error", "message": "Реплика уже выполняется"})
@@ -455,7 +443,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             recording = False
                         else:
                             audio = None
-                        pending.clear()
                         app.state.active[sid] = owner
                         task = asyncio.create_task(run(data, audio))
                 except (TypeError, ValueError, AttributeError, KeyError):

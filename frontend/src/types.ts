@@ -13,7 +13,7 @@ export type Snapshot = { board: Board; messages: Message[]; documents: DocumentI
 export type Health = { ok: boolean; model: string; input: boolean; voices: string[] };
 export type Event = {
   type: string; turn?: string; text?: string; message?: string; board?: Board;
-  wav?: string; cues?: string[]; duration_ms?: number;
+  wav?: string; clip?: string; duration_ms?: number;
 };
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {

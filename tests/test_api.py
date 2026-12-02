@@ -1,5 +1,3 @@
-import time
-
 from fastapi.testclient import TestClient
 
 from visual_tutor.app import create_app
@@ -31,39 +29,77 @@ def test_session_document_and_origin(tmp_path):
         assert client.get(f"/api/sessions/{sid}").status_code == 404
 
 
-def test_voice_tail_cue_waits_for_audio_and_holds_the_board_revision(tmp_path):
+def test_board_is_saved_without_audio_playback_and_survives_cancel(tmp_path):
     class Graph:
         async def astream(self, *_args, context, **_kwargs):
-            yield {"type": "delta", "text": "A" * 320 + " "}
             context.board = context.apply(
-                BoardAction.model_validate({"op": "add", "elements": [{"id": "a", "kind": "text"}]})
+                BoardAction.model_validate({"op": "add", "elements": [{"id": "note", "kind": "text"}]})
             )
-            yield {"type": "tool", "name": "board"}
-
-    class Voice:
-        def describe(self):
-            return {"input": False, "voices": ["ru"]}
-
-        def synthesize(self, *_args):
-            time.sleep(0.1)
-            return pcm_wav(bytes(640))
+            yield {"type": "board", "board": context.board.model_dump()}
+            yield {"type": "tool", "name": "board", "result": {"revision": context.board.revision}}
+            yield {"type": "delta", "text": "Вот схема. Проверьте подписи."}
 
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         app.state.graph = Graph()
-        app.state.voice = Voice()
-        sid = client.post("/api/sessions", json={"title": "Audio cues"}).json()["id"]
-        path = f"/api/sessions/{sid}"
-        with client.websocket_connect(path + "/live") as ws:
-            ws.send_json({"type": "turn", "text": "Create a note", "voice": "ru", "request_id": "test-turn"})
+        app.state.voice = StubVoice()
+        sid = client.post("/api/sessions", json={"title": "Audio and board"}).json()["id"]
+        with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
+            ws.send_json({"type": "turn", "text": "Draw a diagram", "voice": "ru", "audio_flow": True})
             events = []
             while (event := ws.receive_json())["type"] != "done":
                 events.append(event)
                 assert event["type"] != "error", event
-            assert [event["type"] for event in events][-2:] == ["audio", "cue"]
-            assert all(event["turn"] == "test-turn" for event in events)
-            assert app.state.store.board(sid).revision == 0
-            assert client.patch(path + "/board", json={"op": "clear"}).status_code == 409
-            ws.send_json({"type": "cue_played", "cue": events[-1]["cues"][0]})
-            assert ws.receive_json()["board"]["revision"] == 1
-            assert client.patch(path + "/board", json={"op": "clear"}).status_code == 200
+            kinds = [event["type"] for event in events]
+            assert "board" in kinds and kinds.index("board") < kinds.index("audio")
+            assert app.state.store.board(sid).revision == 1
+            ws.send_json({"type": "cancel"})
+            assert ws.receive_json()["type"] == "cancelled"
+        assert "note" in app.state.store.board(sid).elements
+
+
+class StubVoice:
+    synthesized = 0
+
+    def describe(self):
+        return {"input": False, "voices": ["ru"]}
+
+    def synthesize(self, *_args):
+        self.synthesized += 1
+        return pcm_wav(bytes(640))
+
+
+def test_long_audio_uses_a_bounded_window_and_finishes_after_acknowledgements(tmp_path):
+    class Graph:
+        async def astream(self, *_args, **_kwargs):
+            yield {"type": "delta", "text": "Следующая фраза. " * 25}
+
+    app = create_app(Settings(data_dir=tmp_path))
+    with TestClient(app) as client:
+        voice = StubVoice()
+        app.state.graph = Graph()
+        app.state.voice = voice
+        sid = client.post("/api/sessions", json={"title": "Long audio"}).json()["id"]
+        with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
+            ws.send_json({"type": "turn", "text": "Длинный ответ", "voice": "ru", "audio_flow": True})
+            clips = []
+            while len(clips) < 2:
+                event = ws.receive_json()
+                assert event["type"] not in ("error", "done"), event
+                if event["type"] == "audio":
+                    clips.append(event)
+            assert all(clip.get("clip") for clip in clips)
+            assert voice.synthesized == 2
+
+            seen = set()
+            while clips:
+                clip = clips.pop(0)
+                assert clip["clip"] not in seen
+                seen.add(clip["clip"])
+                ws.send_json({"type": "audio_finished", "turn": clip["turn"], "clip": clip["clip"]})
+                if len(seen) + len(clips) < 25:
+                    event = ws.receive_json()
+                    assert event["type"] == "audio", event
+                    clips.append(event)
+            assert len(seen) == 25
+            assert ws.receive_json()["type"] == "done"

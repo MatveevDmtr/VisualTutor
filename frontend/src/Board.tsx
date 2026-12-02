@@ -86,13 +86,25 @@ function Pendulum({ el }: { el: Element }) {
   </>;
 }
 
+function edgeDistance(el: Element, dx: number, dy: number) {
+  if (el.kind === "circle" || el.kind === "graph_node") {
+    return 1 / Math.hypot(2 * dx / el.width, 2 * dy / el.height);
+  }
+  return Math.min(el.width / (2 * Math.abs(dx)), el.height / (2 * Math.abs(dy)));
+}
+
 function ObjectNode({ el, elements }: { el: Element; elements: Scene["elements"] }) {
   if (!el.visible) return null;
   if (el.kind === "connector" || el.kind === "graph_edge") {
     const from = el.source ? elements[el.source] : null, to = el.target ? elements[el.target] : null;
     if (!from?.visible || !to?.visible) return null;
-    const x1=from.x+from.width/2, y1=from.y+from.height/2, x2=to.x+to.width/2, y2=to.y+to.height/2;
-    return <g><line x1={x1} y1={y1} x2={x2} y2={y2} stroke={el.style.stroke} strokeWidth={2}
+    const cx = from.x + from.width / 2, cy = from.y + from.height / 2;
+    const tx = to.x + to.width / 2, ty = to.y + to.height / 2;
+    const dx = tx - cx, dy = ty - cy;
+    if (!dx && !dy) return null;
+    const start = edgeDistance(from, dx, dy), end = edgeDistance(to, dx, dy) + 3 / Math.hypot(dx, dy);
+    const x1 = cx + start * dx, y1 = cy + start * dy, x2 = tx - end * dx, y2 = ty - end * dy;
+    return <g data-object={el.id}><line x1={x1} y1={y1} x2={x2} y2={y2} stroke={el.style.stroke} strokeWidth={2}
       markerEnd="url(#arrowhead)"/><text x={(x1+x2)/2} y={(y1+y2)/2-6} className="axis-label">{el.label}</text></g>;
   }
   let shape;
@@ -132,9 +144,14 @@ export function Whiteboard({ board, scale, add, disabled, onParameter }: {
 }) {
   const entries = Object.values(board.elements);
   const sim = entries.find(el=>el.simulation);
+  const shapes = entries.filter(el=>el.visible && el.kind !== "connector" && el.kind !== "graph_edge");
+  const minX = Math.min(0, ...shapes.map(el=>el.x - 24));
+  const minY = Math.min(0, ...shapes.map(el=>el.y - 24));
+  const maxX = Math.max(960, ...shapes.map(el=>el.x + el.width + 24));
+  const maxY = Math.max(650, ...shapes.map(el=>el.y + el.height + 24));
   return <>
     <div className="board-scroll">
-      {entries.length ? <svg className="scene" viewBox="0 0 960 650" aria-label="Объекты учебной доски"
+      {entries.length ? <svg className="scene" viewBox={`${minX} ${minY} ${maxX-minX} ${maxY-minY}`} aria-label="Объекты учебной доски"
         style={{width:`${scale}%`, minWidth:`${scale}%`}}>
         <defs><marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
           <path d="M0 0L7 3.5L0 7Z" fill="#665284"/>

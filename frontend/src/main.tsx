@@ -54,7 +54,7 @@ function App() {
   const ws = useRef<WebSocket|null>(null);
   const player = useRef<HTMLAudioElement|null>(null);
   const audio = useRef<{ play: () => void; release: () => void } | null>(null);
-  const audioQueue = useRef<Pick<Event, "wav" | "cues" | "duration_ms">[]>([]);
+  const audioQueue = useRef<Pick<Event, "wav" | "clip" | "turn">[]>([]);
   const activeTurn = useRef<string | null>(null);
   const micSetup = useRef<object | null>(null);
   const microphone = useRef(toggleRecording);
@@ -121,16 +121,12 @@ function App() {
 
   function playNext() {
     if (audio.current) return;
-    let next = audioQueue.current.shift();
-    while (next && !next.wav) {
-      next.cues?.forEach(cue => signal({ type: "cue_played", cue }));
-      next = audioQueue.current.shift();
-    }
+    const next = audioQueue.current.shift();
     if (!next?.wav) {
       setPlaying(false);
       return;
     }
-    const cues = next.cues;
+    const { clip: clipId, turn } = next;
     const a = player.current ?? (player.current = new Audio());
     const source = "data:audio/wav;base64," + next.wav;
     const clip = { play, release };
@@ -150,19 +146,12 @@ function App() {
         release();
         audio.current = null;
         setAudioBlocked(false);
+        if (clipId) signal({type:"audio_finished", turn, clip:clipId});
         playNext();
-      }
-    }
-    let acknowledged = false;
-    function acknowledge() {
-      if (audio.current === clip && !acknowledged) {
-        acknowledged = true;
-        cues?.forEach(cue => signal({type:"cue_played", cue}));
       }
     }
     function unavailable() {
       if (audio.current !== clip) return;
-      acknowledge();
       setNotice("Браузер не смог воспроизвести аудио.");
       finish();
     }
@@ -175,7 +164,6 @@ function App() {
     }
     a.onplaying = () => {
       if (a.currentSrc !== source) return;
-      acknowledge();
       setAudioBlocked(false);
     };
     a.onended = finish;
@@ -254,14 +242,8 @@ function App() {
           const next = e.board;
           setBoard(old => next.revision >= old.revision ? next : old);
         }
-        if (e.type === "audio" || e.type === "cue") {
-          const queuedMs = audioQueue.current.reduce((ms, clip) => ms + (clip.duration_ms ?? 0), 0);
-          if (audioQueue.current.length >= 20 || queuedMs + (e.duration_ms ?? 0) > 60_000) {
-            setNotice("Очередь звука заполнена. Остановите воспроизведение и повторите реплику.");
-            stop();
-            return;
-          }
-          audioQueue.current.push({ wav: e.wav, cues: e.cues, duration_ms: e.duration_ms });
+        if (e.type === "audio" && e.wav) {
+          audioQueue.current.push({ wav: e.wav, clip: e.clip, turn: e.turn });
           playNext();
         }
         if (e.type === "cancelled" || e.type === "done" || e.type === "error") {
@@ -295,7 +277,7 @@ function App() {
     if (!text.trim() || busy || playing || recording) return;
     enableAudio();
     const request_id = crypto.randomUUID();
-    if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking})) {
+    if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking, audio_flow:true})) {
       setNotice("Соединение устанавливается. Повторите отправку."); return;
     }
     activeTurn.current = request_id;
@@ -311,7 +293,7 @@ function App() {
     if (!record.current) return;
     disconnectMic();
     const request_id = crypto.randomUUID();
-    if (signal({type:"audio_end", request_id, mode, voice:voice||null, thinking, language:null})) {
+    if (signal({type:"audio_end", request_id, mode, voice:voice||null, thinking, language:null, audio_flow:true})) {
       activeTurn.current = request_id;
       setBusy(true);
     }

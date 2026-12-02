@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import threading
@@ -5,9 +6,14 @@ import wave
 from io import BytesIO
 from pathlib import Path
 
+import httpx
+
+from .speech_text import MATH_DELIMITERS, MATH_MARK, MATH_SPAN, normalize
+
 SAMPLE_RATE = 16_000
 MAX_PCM = 2 * SAMPLE_RATE * 90
 HOTWORDS = "attention self-attention softmax backpropagation PyTorch Qwen LoRA gradient descent flow matching"
+LOG = logging.getLogger(__name__)
 
 
 def select_voice(requested: str | None, text: str, available: list[str]) -> str | None:
@@ -30,31 +36,47 @@ def pcm_wav(pcm: bytes) -> bytes:
 class Phrases:
     def __init__(self):
         self.tail = ""
-        self.in_code = False
+        self.fence = None
         self.marker = ""
 
     def feed(self, text: str) -> list[str]:
-        # Retain up to two backticks when a fence is split across stream events.
+        # Retain up to two fence characters when a delimiter crosses stream events.
         text = self.marker + text
         self.marker = ""
-        trailing = re.search(r"`{1,2}$", text)
-        if trailing and not text.endswith("```"):
+        trailing = re.search(r"(?<!\x60)\x60{1,2}$|(?<!~)~{1,2}$", text)
+        if trailing:
             self.marker = trailing.group()
             text = text[: trailing.start()]
-        for i, part in enumerate(text.split("```")):
-            if i:
-                self.in_code = not self.in_code
-            if not self.in_code:
+        for part in re.split(r"(\x60\x60\x60|~~~)", text):
+            if part == self.fence:
+                self.fence = None
+            elif part in ("\x60\x60\x60", "~~~") and self.fence is None:
+                self.fence = part
+            elif self.fence is None:
                 self.tail += part
         result = []
-        while match := re.search(r"(?:[.!?…]|\n)\s+(?=\S)", self.tail):
-            phrase = self.tail[: match.start() + 1].strip()
-            if phrase:
-                result.append(phrase)
-            self.tail = self.tail[match.end() :]
-        if len(self.tail) > 320:
+        start = 0
+        closing = None
+        for match in re.finditer(rf"(?P<math>{MATH_MARK})|[.!?…]\s+(?=\S)|\n[ \t]*(?=\S)", self.tail):
+            mark = match["math"]
+            if mark:
+                if mark == closing:
+                    closing = None
+                elif closing is None:
+                    closing = MATH_DELIMITERS.get(mark)
+            elif closing is None:
+                phrase = self.tail[start : match.start() + 1].strip()
+                if phrase:
+                    result.append(phrase)
+                start = match.end()
+        self.tail = self.tail[start:]
+        if len(self.tail) > 320 and closing is None:
             split = self.tail.rfind(" ", 140, 320)
             split = 320 if split < 0 else split
+            for formula in MATH_SPAN.finditer(self.tail):
+                if formula.start() < split < formula.end():
+                    split = formula.end()
+                    break
             result.append(self.tail[:split].strip())
             self.tail = self.tail[split:].lstrip()
         return result
@@ -64,79 +86,31 @@ class Phrases:
         return [tail] if tail else []
 
 
-def normalize(text: str, language: str = "ru") -> str:
-    text = re.sub(r"```[\s\S]*?(?:```|$)", " ", text)
-    text = re.sub(r"https?://\S+", " ", text)
-    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    if language == "en":
-        text = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1 divided by \2", text)
-        text = re.sub(r"\\sqrt\{([^{}]+)\}", r"square root of \1", text)
-    else:
-        text = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1 делённое на \2", text)
-        text = re.sub(r"\\sqrt\{([^{}]+)\}", r"корень из \1", text)
-    symbols = {
-        "π": " пи ",
-        "α": " альфа ",
-        "β": " бета ",
-        "θ": " тета ",
-        "Σ": " сумма ",
-        "²": " в квадрате ",
-        "³": " в кубе ",
-        "^2": " в квадрате ",
-        "×": " умножить на ",
-        "≤": " меньше или равно ",
-        "≥": " больше или равно ",
-        "=": " равно ",
-        "\\pi": " пи ",
-        "\\sum": " сумма ",
-        "\\times": " умножить на ",
-    }
-    if language == "en":
-        symbols = dict(
-            zip(
-                symbols,
-                (
-                    " pi ",
-                    " alpha ",
-                    " beta ",
-                    " theta ",
-                    " sum ",
-                    " squared ",
-                    " cubed ",
-                    " squared ",
-                    " times ",
-                    " less than or equal to ",
-                    " greater than or equal to ",
-                    " equals ",
-                    " pi ",
-                    " sum ",
-                    " times ",
-                ),
-                strict=True,
-            )
-        )
-    for source, spoken in symbols.items():
-        text = text.replace(source, spoken)
-    return " ".join(re.sub(r"[#`$*{}_|]", " ", text).split())
-
-
 class Voice:
-    def __init__(self, stt: Path | None, voices: dict[str, Path], device: str = "cpu"):
+    def __init__(
+        self, stt: Path | None, voices: dict[str, Path], device: str = "cpu", *, silero_url: str | None = None
+    ):
         self.stt_path = stt
         self.voices = voices
         self.device = device
+        self.silero_url = silero_url
         self._stt = None
         self._speakers = {}
         self._speech_lock = threading.Lock()
         self._voice_lock = threading.Lock()
 
     def describe(self) -> dict:
+        available = [name for name in self.voices if self.has_piper_voice(name)]
+        if self.silero_url and "ru" not in available:
+            available.append("ru")
         return {
             "input": self.stt_path is not None and self.stt_path.is_dir(),
-            "voices": [
-                name for name, p in self.voices.items() if p.is_file() and Path(str(p) + ".json").is_file()
-            ],
+            "voices": available,
         }
+
+    def has_piper_voice(self, name: str) -> bool:
+        path = self.voices.get(name)
+        return bool(path and path.is_file() and Path(str(path) + ".json").is_file())
 
     def transcribe(self, pcm: bytes, language: str | None = None) -> str:
         if not pcm or len(pcm) % 2 or len(pcm) > MAX_PCM:
@@ -172,6 +146,20 @@ class Voice:
         text = normalize(text, name)
         if not text:
             return b""
+        if name == "ru" and self.silero_url:
+            try:
+                with httpx.Client(trust_env=False, timeout=httpx.Timeout(8, connect=1)) as http:
+                    response = http.post(self.silero_url, json={"text": text})
+                    response.raise_for_status()
+                wav = response.content
+                with wave.open(BytesIO(wav)) as sound:
+                    if sound.getnchannels() != 1 or sound.getsampwidth() != 2 or not sound.getnframes():
+                        raise ValueError("Silero must return mono 16-bit PCM")
+                return wav
+            except (httpx.HTTPError, wave.Error, ValueError, EOFError) as exc:
+                LOG.warning("Silero unavailable, using Piper (%s)", type(exc).__name__)
+        if not self.has_piper_voice(name):
+            raise ValueError("Piper fallback is unavailable.")
         with self._voice_lock:
             if name not in self._speakers:
                 from piper import PiperVoice

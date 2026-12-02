@@ -18,6 +18,25 @@ class Settings(BaseSettings):
     stt_device: str = "cpu"
     tts_ru: Path | None = None
     tts_en: Path | None = None
+    silero_url: str | None = None
+
+    @field_validator("silero_url")
+    @classmethod
+    def silero_endpoint(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        url = urlsplit(value)
+        if (
+            (url.scheme, url.hostname) != ("http", "127.0.0.1")
+            or not url.port
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or url.path != "/synthesize"
+        ):
+            raise ValueError("use a loopback Silero endpoint ending in /synthesize")
+        return value
 
     @field_validator("llama_url")
     @classmethod

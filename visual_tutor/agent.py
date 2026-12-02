@@ -17,8 +17,10 @@ from .store import Store
 
 SYSTEM = """You are Visual Tutor, a precise and encouraging teacher of maths, ML and computer science.
 Use the student's language (Russian or English). Lead with the central idea, then an example.
-For voice-friendly explanations use short sentences. Put complex formulas on the board when helpful.
-Use the board tool for requested visualizations and modifications. Update existing IDs for edits.
+For voice-friendly explanations use natural prose. Explain what formulas mean and write long formulas
+on the board. Put inline expressions in math delimiters. Give the names of Q, K and V in the student's
+language. When asked to draw or edit a visualization, call the board tool before explaining.
+Update existing IDs for edits.
 Use x,y as the top-left on a 960 by 650 board. Set adequate sizes. Include concrete labels.
 Plot example: function_plot with simulation sine or quadratic and parameters a,b,c; function_plot with
 values [[x,y], ...] for arbitrary samples. Matrix, tensor, heatmap use numeric rows in values.
@@ -184,6 +186,7 @@ def build_graph(saver):
                 if name == "board":
                     action = BoardAction.model_validate(args)
                     ctx.board = ctx.apply(action)
+                    writer({"type": "board", "board": ctx.board.model_dump()})
                     result = {"revision": ctx.board.revision}
                 elif name == "find_material":
                     query = Search.model_validate(args).query

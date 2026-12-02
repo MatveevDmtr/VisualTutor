@@ -1,0 +1,279 @@
+"""Convert tutor prose and common mathematical notation into speakable text."""
+
+import re
+from collections import deque
+
+MATH_DELIMITERS = {"$$": "$$", "$": "$", r"\(": r"\)", r"\[": r"\]"}
+MATH_MARK = r"(?<!\\)\$\$?|\\[()\[\]]"
+MATH_SPAN = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]|(?<!\\)\$\$(.*?)\$\$|(?<!\\)\$([^$\n]+)\$", re.DOTALL)
+MATH_TOKEN = re.compile(r"\\[A-Za-z]+|\d+(?:\.\d+)?|[A-Z](?![a-z])|[A-Za-z]+|[А-Яа-яЁё]+|\S")
+NUMBER = re.compile(r"\b(\d+)[.,](\d+)\b")
+TOKEN_INFLECTION = re.compile(r"\bтокен(?:ами|ах|ам|ов|ом|а|у|е|ы)?\b", re.IGNORECASE)
+
+SYMBOLS = {
+    "π": ("пи", "pi"),
+    "α": ("альфа", "alpha"),
+    "β": ("бета", "beta"),
+    "θ": ("тета", "theta"),
+    "Σ": ("сумма", "sum"),
+    "σ": ("сигма", "sigma"),
+    "Δ": ("дельта", "delta"),
+    "²": ("в квадрате", "squared"),
+    "³": ("в кубе", "cubed"),
+    "+": ("плюс", "plus"),
+    "-": ("минус", "minus"),
+    "−": ("минус", "minus"),
+    "×": ("умножить на", "times"),
+    "·": ("умножить на", "times"),
+    "*": ("умножить на", "times"),
+    "/": ("делённое на", "divided by"),
+    "=": ("равно", "equals"),
+    "≈": ("примерно равно", "is approximately"),
+    "<": ("меньше", "less than"),
+    ">": ("больше", "greater than"),
+    "≤": ("меньше или равно", "less than or equal to"),
+    "≥": ("больше или равно", "greater than or equal to"),
+    "→": ("переходим к", "leads to"),
+    "∞": ("бесконечность", "infinity"),
+    "±": ("плюс-минус", "plus or minus"),
+    "≠": ("не равно", "does not equal"),
+    "∈": ("принадлежит", "belongs to"),
+    "∉": ("не принадлежит", "does not belong to"),
+    "∫": ("интеграл", "integral"),
+    "∂": ("частная производная", "partial derivative"),
+    "∇": ("градиент", "gradient"),
+}
+COMMANDS = {
+    r"\pi": "π",
+    r"\alpha": "α",
+    r"\beta": "β",
+    r"\theta": "θ",
+    r"\sum": "Σ",
+    r"\sigma": "σ",
+    r"\Delta": "Δ",
+    r"\cdot": "·",
+    r"\times": "×",
+    r"\div": "/",
+    r"\leq": "≤",
+    r"\le": "≤",
+    r"\geq": "≥",
+    r"\ge": "≥",
+    r"\approx": "≈",
+    r"\to": "→",
+    r"\infty": "∞",
+    r"\pm": "±",
+    r"\neq": "≠",
+    r"\ne": "≠",
+    r"\in": "∈",
+    r"\notin": "∉",
+    r"\int": "∫",
+    r"\partial": "∂",
+    r"\nabla": "∇",
+    r"\cos": "cosine",
+    r"\sin": "sine",
+    r"\tan": "tangent",
+    r"\log": "logarithm",
+}
+FUNCTIONS = {"cosine": "косинус", "sine": "синус", "tangent": "тангенс", "logarithm": "логарифм"}
+MATH_COMMAND = re.compile(
+    r"(?:" + "|".join(map(re.escape, (*COMMANDS, r"\frac", r"\dfrac", r"\tfrac", r"\sqrt", r"\lim"))) + r")\b"
+)
+WRAPPERS = {r"\mathrm", r"\mathsf", r"\mathbf", r"\operatorname", r"\text", r"\mbox"}
+RAW_ARGUMENT = r"\{(?:[^{}]|\{[^{}]*\})*\}"
+RAW_FORMULA = re.compile(rf"\\[A-Za-z]+(?:\s*{RAW_ARGUMENT}){{1,2}}|\\[A-Za-z]+(?:\s+[A-Za-z0-9]\b)?")
+RUSSIAN_LETTERS = dict(
+    zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [
+            "а",
+            "бэ",
+            "цэ",
+            "дэ",
+            "е",
+            "эф",
+            "гэ",
+            "аш",
+            "и",
+            "джей",
+            "ка",
+            "эль",
+            "эм",
+            "эн",
+            "о",
+            "пэ",
+            "кью",
+            "эр",
+            "эс",
+            "тэ",
+            "у",
+            "ви",
+            "дубль-вэ",
+            "икс",
+            "игрек",
+            "зэт",
+        ],
+        strict=True,
+    )
+)
+GLOSSARY = {
+    "self-attention": "механизм самовнимания",
+    "cross-attention": "перекрёстное внимание",
+    "attention": "внимание",
+    "softmax": "софтма́кс",
+    "embedding": "эмбе́ддинг",
+    "embeddings": "эмбе́ддинги",
+    "transformer": "трансфо́рмер",
+    "backpropagation": "обратное распространение ошибки",
+    "PyTorch": "Пайто́рч",
+    "Qwen": "Квэ́н",
+    "LoRA": "Ло́ра",
+}
+WORDS = re.compile(r"\b(?:" + "|".join(map(re.escape, GLOSSARY)) + r")\b", re.IGNORECASE)
+TERM_PRONUNCIATION = {term.casefold(): value for term, value in GLOSSARY.items()}
+FORMULA_IN_TEXT = ("формула приведена в тексте", "formula shown in the text")
+
+
+def _decimal(match: re.Match, english: bool) -> str:
+    mark = "point" if english else "запятая"
+    fraction = " ".join(match[2]) if match[2].startswith("0") else match[2]
+    return f"{match[1]} {mark} {fraction}"
+
+
+class _Math:
+    def __init__(self, text: str, english: bool):
+        text = re.sub(r"(?<=[QKV])(?=[QKV])", " × ", text)
+        if not english and NUMBER.fullmatch(text.strip()):
+            text = NUMBER.sub(lambda match: _decimal(match, english), text)
+        self.tokens = deque(MATH_TOKEN.findall(text))
+        self.english = english
+        self.unsupported = False
+
+    def compound(self, value: str) -> bool:
+        return any(f" {SYMBOLS[symbol][self.english]} " in value for symbol in ("+", "-", "/", "×"))
+
+    def grouped(self, value: str) -> str:
+        if not self.compound(value):
+            return value
+        return (
+            f"open parenthesis {value} close parenthesis"
+            if self.english
+            else f"открываем скобку, {value}, закрываем скобку"
+        )
+
+    def read(self, until: str = "", depth: int = 0) -> str:
+        parts = []
+        while self.tokens:
+            if self.tokens[0] == until:
+                self.tokens.popleft()
+                break
+            parts.append(self.atom(depth))
+        return " ".join(filter(None, parts))
+
+    def atom(self, depth: int) -> str:
+        if not self.tokens:
+            return ""
+        token = self.tokens.popleft()
+        if depth >= 20:
+            return ""
+        if token == "{":
+            return self.read("}", depth + 1)
+        if token in WRAPPERS:
+            return self.atom(depth + 1)
+        if token == "|":
+            if "|" not in self.tokens:
+                self.unsupported = True
+                return ""
+            value = self.read("|", depth + 1)
+            return ("absolute value of " if self.english else "модуль ") + value
+        if token in (r"\frac", r"\dfrac", r"\tfrac"):
+            numerator, denominator = self.atom(depth + 1), self.atom(depth + 1)
+            middle = "divided by" if self.english else "делённое на"
+            return f"{self.grouped(numerator)} {middle} {self.grouped(denominator)}"
+        if token == r"\sqrt":
+            root = "square root of" if self.english else "корень из"
+            if self.tokens and self.tokens[0] == "[":
+                self.tokens.popleft()
+                degree = self.read("]", depth + 1)
+                root = f"root of degree {degree} of" if self.english else f"корень степени {degree} из"
+            value = self.atom(depth + 1)
+            if self.compound(value):
+                ending = "end of root" if self.english else "конец подкоренного выражения"
+                return f"{root} {value}, {ending}"
+            return f"{root} {value}"
+        if token in (r"\sum", "Σ", r"\int", "∫"):
+            limits = {}
+            while self.tokens and self.tokens[0] in ("_", "^"):
+                index = self.tokens.popleft()
+                limits[index] = self.atom(depth + 1)
+            parts = [SYMBOLS[COMMANDS.get(token, token)][self.english]]
+            if "_" in limits:
+                parts.append(("from " if self.english else "от ") + limits["_"])
+            if "^" in limits:
+                parts.append(("to " if self.english else "до ") + limits["^"])
+            return " ".join(parts)
+        if token in ("^", "_"):
+            value = self.atom(depth + 1)
+            if not value:
+                return ""
+            if token == "_":
+                return ("subscript " if self.english else "с индексом ") + value
+            if value in ("2", "3"):
+                return SYMBOLS["²" if value == "2" else "³"][self.english]
+            if value in ("T", "тэ", "transposed", "транспонированная"):
+                return "transposed" if self.english else "транспонированная"
+            return ("to the power of " if self.english else "в степени ") + value
+        if token in (r"\top", r"\intercal"):
+            return "transposed" if self.english else "транспонированная"
+        if token == r"\lim":
+            return "limit" if self.english else "предел"
+        if token in (r"\left", r"\right", r"\quad", r"\qquad", "(", ")", "[", "]", "{", "}", "\\", "&", "$"):
+            return ""
+        token = COMMANDS.get(token, token)
+        if token in FUNCTIONS:
+            return token if self.english else FUNCTIONS[token]
+        if token in SYMBOLS:
+            return SYMBOLS[token][self.english]
+        if token.startswith("\\"):
+            self.unsupported = True
+            return ""
+        if NUMBER.fullmatch(token):
+            return NUMBER.sub(lambda match: _decimal(match, self.english), token)
+        if not self.english and len(token) == 1 and token.casefold() in RUSSIAN_LETTERS:
+            return RUSSIAN_LETTERS[token.casefold()]
+        return token
+
+
+def speak_math(text: str, english: bool) -> str:
+    formula = _Math(text, english)
+    result = formula.read()
+    return FORMULA_IN_TEXT[english] if formula.unsupported else result
+
+
+def normalize(text: str, language: str = "ru") -> str:
+    english = language == "en"
+    text = re.sub(r"(?s)```.*?(?:```|$)|~~~.*?(?:~~~|$)|<svg\b.*?(?:</svg\s*>|$)", " ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    if MATH_SPAN.search(text):
+        text = MATH_SPAN.sub(
+            lambda match: (
+                " " + speak_math(next(value for value in match.groups() if value is not None), english) + " "
+            ),
+            text,
+        )
+    if MATH_COMMAND.search(text):
+        text = RAW_FORMULA.sub(lambda match: f" {speak_math(match[0], english)} ", text)
+    text = re.sub(
+        r"\^\s*(?:\{([23])\}|([23])(?!\d))",
+        lambda match: f" {SYMBOLS['²' if (match[1] or match[2]) == '2' else '³'][english]} ",
+        text,
+    )
+    for symbol in ("π", "α", "β", "θ", "Σ", "²", "³", "×", "≤", "≥", "=", "≠", "∈", "∉"):
+        text = text.replace(symbol, f" {SYMBOLS[symbol][english]} ")
+    text = NUMBER.sub(lambda match: _decimal(match, english), text)
+    if not english:
+        text = TOKEN_INFLECTION.sub(lambda match: match[0][:2] + "\u0301" + match[0][2:], text)
+        text = WORDS.sub(lambda match: TERM_PRONUNCIATION[match[0].casefold()], text)
+        text = re.sub(r"\b[QKV]\b", lambda match: RUSSIAN_LETTERS[match[0].lower()], text)
+    text = " ".join(re.sub(r"[#`$*_{}|\[\]\\]", " ", text).split())
+    return re.sub(r"\s+([,.!?;:])", r"\1", text)

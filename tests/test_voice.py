@@ -26,3 +26,26 @@ def test_sentence_boundaries_and_markdown():
     assert phrases.finish() == ["Далее"]
     assert "пи" in normalize("**Площадь:** $π r^2$.\n```json\nignore\n```")
     assert "ignore" not in normalize("```mermaid\ngraph TD\n```\nВот схема.")
+
+
+def test_speaks_nested_attention_formula_and_stresses_token_inflections():
+    text = normalize(r"Для токенов: \(\frac{QK^{\mathsf{T}}}{\sqrt{d_k}}\). Потом softmax.")
+    assert "то́кенов" in text
+    assert "ка транспонированная" in text
+    assert "делённое на корень из дэ с индексом ка" in text
+    assert "софтма́кс" in text
+    assert "\\" not in text
+
+
+def test_math_block_stays_together_across_stream_breaks():
+    phrases = Phrases()
+    assert phrases.feed("Считаем $$\\frac{QK^T}{\n") == []
+    assert phrases.feed("  \\sqrt{d_k}}$$. Далее") == ["Считаем $$\\frac{QK^T}{\n  \\sqrt{d_k}}$$."]
+    assert phrases.finish() == ["Далее"]
+
+
+def test_math_preserves_inequality_absolute_value_and_root_scope():
+    assert normalize(r"$x\neq y$") == "икс не равно игрек"
+    assert normalize(r"$|x|=2$", "en") == "absolute value of x equals 2"
+    assert normalize(r"$\sqrt{x+y}$") == "корень из икс плюс игрек, конец подкоренного выражения"
+    assert normalize(r"$\sqrt{x}+y$") == "корень из икс плюс игрек"

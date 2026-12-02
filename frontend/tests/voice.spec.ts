@@ -59,9 +59,12 @@ test("draw attention and retain the spoken answer when autoplay needs permission
     await prompt.press("Enter");
     const play = page.getByRole("button", { name: "Воспроизвести звук" });
     await expect(play).toBeVisible({ timeout: 75_000 });
-    await play.click();
     await expect(page.getByRole("img", { name: "Объекты учебной доски" })).toBeVisible({ timeout: 20_000 });
     expect(await page.locator("[data-object]").count()).toBeGreaterThan(4);
+    const stored = await request.get(`/api/sessions/${id}`);
+    expect((await stored.json()).board.revision).toBeGreaterThan(0);
+    await play.click();
+    await expect(play).toHaveCount(0);
     await page.getByRole("button", { name: "Остановить ответ" }).click();
     await expect(page.getByText("Готов к уроку", { exact: true })).toBeVisible();
   } finally {
