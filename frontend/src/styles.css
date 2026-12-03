@@ -89,6 +89,8 @@ small { color: var(--quiet); }
 .object-label { justify-content:center; flex-direction:column; gap:4px; text-align:center; font-size:15px; font-weight:620; padding:7px 14px; }
 [data-kind="diamond"] .object-label { max-width:74%; margin:auto; font-size:13px; }
 [data-kind="parallelogram"] .object-label { padding-inline:26px; }
+[data-kind="neural_network_layer"] .object-label { padding-left:29%; }
+[data-kind="tensor"] .object-label { padding:14px 21px 4px 10px; }
 .board-formula { display:inline-block; max-width:100%; color:#33234d; font-weight:400; line-height:1.35; }
 .board-equation { justify-content:center; font-size:18px; }
 .board-label { font-size:18px; }

@@ -313,7 +313,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ctx = TurnContext(sid, app.state.model, store, initial_board, apply, app.state.embeddings)
                 config = graph_config(sid)
                 with tracing_context(enabled=False):
-                    async with asyncio.timeout(180):
+                    async with asyncio.timeout(270):
                         async for event in app.state.graph.astream(
                             {"text": text, "mode": request.mode, "thinking": request.thinking},
                             config,
@@ -328,7 +328,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         snapshot = await app.state.graph.aget_state(config)
                         answer = snapshot.values["history"][-1]["content"]
                         try:
-                            async with asyncio.timeout(75):
+                            async with asyncio.timeout(100):
                                 narration = await narrate(ctx.model, text, answer, voice_name, initial_board, ctx.board)
                         except (httpx.HTTPError, TimeoutError, ValueError) as exc:
                             LOG.warning("Local narration failed (%s)", type(exc).__name__)

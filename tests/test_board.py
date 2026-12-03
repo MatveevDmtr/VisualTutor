@@ -74,3 +74,18 @@ def test_diagram_preserves_branches_and_rich_labels():
     assert len(branches) == 2 and branches[0].latex == "W_Q"
     assert next(obj.latex for obj in objects if obj.kind == "annotation") == r"y=\hat{y}"
     assert len(next(obj.members for obj in objects if obj.kind == "group")) == 3
+
+
+def test_neural_layers_and_feature_maps_use_meaningful_shapes_with_generic_model_shapes():
+    plan = Diagram.model_validate({
+        "nodes": [
+            {"label": "Блок энкодирования", "column": 0, "shape": "rectangle", "latex": ""},
+            {"label": "Карты признаков", "column": 1, "shape": "rectangle", "latex": ""},
+        ],
+        "edges": [{"source": 0, "target": 1, "latex": ""}],
+        "sections": [],
+        "notes": [],
+    })
+    assert [element.kind for element in plan.action(Board()).elements] == [
+        "neural_network_layer", "tensor", "connector",
+    ]

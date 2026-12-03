@@ -25,6 +25,7 @@ class LlamaClient:
         *,
         thinking: bool = False,
         response_schema: dict | None = None,
+        max_tokens: int | None = None,
     ) -> dict:
         payload = {
             "model": self.model,
@@ -39,6 +40,8 @@ class LlamaClient:
         if response_schema is not None:
             payload["response_format"] = {"type": "json_object", "schema": response_schema}
             payload["max_tokens"] = 2400
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         chunks = []
         calls: dict[int, dict] = {}
         ended = False

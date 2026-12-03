@@ -105,16 +105,28 @@ async def test_drawing_request_in_chat_creates_scene_when_model_never_calls_a_to
 
         async def complete(self, messages, tools, on_text, *, thinking, response_schema=None):
             if response_schema:
+                data = json.loads(messages[-1]["content"])
+                assert data["answer"] == self.answer
+                assert not data["current_board"] or "текущей" in data["question"]
+                assert len(messages) == 2
                 return {"role": "assistant", "content": json.dumps({
                     "page_mode": self.page_mode,
-                    "nodes": [{"label": "Запросы", "column": 0, "latex": "Q"},
-                              {"label": "Веса", "column": 1, "latex": ""}],
+                    "nodes": [{"label": "Скрытое состояние" if "RNN" in self.answer else "Запросы",
+                               "column": 0, "latex": "Q"},
+                              {"label": "Выход" if "RNN" in self.answer else "Веса",
+                               "column": 1, "latex": ""}],
                     "edges": [{"source": 0, "target": 1, "latex": ""}],
                     "sections": [],
                     "notes": [],
                 })}
-            on_text("На схеме запросы задают веса.")
-            return {"role": "assistant", "content": "На схеме запросы задают веса."}
+            self.answer = (
+                "RNN переносит скрытое состояние."
+                if "RNN" in messages[-1]["content"] else "На схеме запросы задают веса."
+            )
+            if "RNN" in self.answer:
+                assert "Запросы" not in messages[0]["content"]
+            on_text(self.answer)
+            return {"role": "assistant", "content": self.answer}
 
     store = Store(tmp_path / "data.db")
     sid = store.create("Attention")["id"]
@@ -130,10 +142,11 @@ async def test_drawing_request_in_chat_creates_scene_when_model_never_calls_a_to
         assert store.board(sid).revision == 1
         assert {element.label for element in store.board(sid).elements.values()} >= {"Запросы", "Веса"}
         event_types = [event["type"] for event in events]
-        assert event_types.index("board") < event_types.index("delta")
+        assert event_types.index("delta") < event_types.index("board")
         first = store.board(sid)
         second = await graph.ainvoke({"text":"Нарисуй новую схему RNN"}, config, context=ctx)
         assert second["history"][-1]["board_page"] == 2
+        assert "Скрытое состояние" in {el.label for el in store.board(sid).elements.values()}
         assert store.board(sid, 1) == first
         assert set(first.elements).isdisjoint(store.board(sid).elements)
         previous_elements = set(store.board(sid).elements)

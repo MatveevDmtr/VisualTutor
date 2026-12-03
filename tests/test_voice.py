@@ -3,7 +3,7 @@ from io import BytesIO
 
 import pytest
 
-from visual_tutor.voice import normalize, pcm_wav
+from visual_tutor.voice import NARRATION_RATE, Voice, encode_wav, normalize, pcm_wav
 
 
 def test_pcm_format_and_bounds():
@@ -48,3 +48,23 @@ def test_names_initialisms_and_reads_recurrence_in_math_environment():
     assert "гиперболический тангенс" in spoken
     assert "икс с крышкой" in spoken
     assert "формула приведена" not in spoken
+
+
+def test_mixed_speech_switches_engine_and_keeps_formula_in_the_russian_track(monkeypatch):
+    voice = Voice(None, {})
+    monkeypatch.setattr(voice, "describe", lambda: {"voices": ["ru", "en"]})
+    calls = []
+
+    def render(text, name):
+        calls.append((text, name))
+        sample = b"\x01\x00" if name == "ru" else b"\x02\x00"
+        return encode_wav(sample * 100, NARRATION_RATE)
+
+    monkeypatch.setattr(voice, "_synthesize_text", render, raising=False)
+    wav = voice.synthesize(r"Сначала layer normalization, затем \(p_{\text{model}}=\sqrt{x}\).", "ru")
+    assert [name for _, name in calls] == ["ru", "en", "ru"]
+    assert calls[1][0] == "layer normalization"
+    assert "с индексом модели" in calls[2][0]
+    assert "корень из икс" in calls[2][0]
+    with wave.open(BytesIO(wav)) as sound:
+        assert sound.readframes(sound.getnframes()) == b"\x01\x00" * 100 + b"\x02\x00" * 100 + b"\x01\x00" * 100

@@ -9,8 +9,8 @@ test("render branched diagram, math on three surfaces, and the section frame", a
     const board = await request.patch(endpoint + "/board", {data:{op:"add", elements:[
       {id:"stage", kind:"group", label:"Проекции", x:20, y:35, width:810, height:445, members:["input","q","k","v","scores"]},
       {id:"input", kind:"pill", label:"Вход", latex:"X", x:48, y:218, width:182, height:80},
-      {id:"q", kind:"parallelogram", label:"Запросы", latex:"Q=XW_Q", x:336, y:75, width:182, height:80},
-      {id:"k", kind:"rectangle", label:"Ключи", latex:"K=XW_K", x:336, y:218, width:182, height:80},
+      {id:"q", kind:"tensor", label:"Запросы", latex:"Q=XW_Q", x:336, y:75, width:182, height:80},
+      {id:"k", kind:"neural_network_layer", label:"Ключи", latex:"K=XW_K", x:336, y:218, width:182, height:80},
       {id:"v", kind:"circle", label:"Значения", latex:"V=XW_V", x:336, y:363, width:182, height:94},
       {id:"scores", kind:"rectangle", label:"Оценки", latex:"QK^{\\mathsf T}", x:626, y:218, width:182, height:80},
       {id:"output", kind:"pill", label:"Выход", x:920, y:218, width:182, height:80},
@@ -30,7 +30,8 @@ test("render branched diagram, math on three surfaces, and the section frame", a
     await expect(scene.getByText("Проекции")).toBeVisible();
     await expect(scene.locator('[data-kind="connector"] path[marker-end]')).toHaveCount(6);
     await expect(scene.locator('[data-object="v-output"] path[marker-end]')).toHaveAttribute("d", / L.* C/);
-    await expect(scene.locator('[data-kind="parallelogram"] polygon')).toBeVisible();
+    await expect(scene.locator('[data-kind="tensor"] rect')).toHaveCount(2);
+    await expect(scene.locator('[data-kind="neural_network_layer"] rect')).toHaveCount(4);
     for (const id of ["q","q-proj","scale"]) {
       await expect(scene.locator('[data-object="' + id + '"] .katex')).toBeVisible();
     }

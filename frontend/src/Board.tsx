@@ -168,7 +168,7 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
   const opts = { fill: el.style.fill, stroke: el.style.stroke, strokeWidth: 1.8 };
   if (el.simulation === "pendulum") shape = <Pendulum el={el}/>;
   else if (["function_plot","scatter_plot","coordinate_system"].includes(el.kind)) shape=<Plot el={el}/>;
-  else if (["matrix","tensor","heatmap"].includes(el.kind)) shape=<Grid el={el}/>;
+  else if (["matrix","heatmap"].includes(el.kind) || (el.kind==="tensor" && el.values.length)) shape=<Grid el={el}/>;
   else if (el.kind === "vector_field") shape=<VectorField el={el}/>;
   else if (el.kind === "equation") {
     shape=<foreignObject width={el.width} height={el.height}>
@@ -195,8 +195,17 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
             stroke={el.style.stroke} strokeWidth={2} markerEnd="url(#arrowhead)"/>
         : el.kind==="diamond" ? <polygon points={`${el.width/2},0 ${el.width},${el.height/2} ${el.width/2},${el.height} 0,${el.height/2}`} {...opts} strokeLinejoin="round"/>
         : el.kind==="parallelogram" ? <polygon points={`18,0 ${el.width},0 ${el.width-18},${el.height} 0,${el.height}`} {...opts} strokeLinejoin="round"/>
-        : <rect width={el.width} height={el.height}
-            rx={el.kind==="pill" ? el.height/2 : el.kind==="neural_network_layer" ? 18 : 11} {...opts}/>}
+        : el.kind==="tensor" ? <g>
+            <rect x={12} width={Math.max(1,el.width-12)} height={Math.max(1,el.height-12)} rx={9}
+              {...opts} fillOpacity={.45}/>
+            <rect y={12} width={Math.max(1,el.width-12)} height={Math.max(1,el.height-12)} rx={9} {...opts}/>
+          </g>
+        : el.kind==="neural_network_layer" ? <g>
+            <rect width={el.width} height={el.height} rx={14} {...opts}/>
+            {[0,1,2].map(i => <rect key={i} x={el.width*(.065+i*.048)} y={el.height*.24}
+              width={el.width*.105} height={el.height*.52} rx={3} {...opts}/>)}
+          </g>
+        : <rect width={el.width} height={el.height} rx={el.kind==="pill" ? el.height/2 : 11} {...opts}/>}
       <foreignObject width={el.width} height={el.height}>
         <div className="object-label">
           <span>{el.label || (el.kind==="image" ? "Изображение" : "")}</span>

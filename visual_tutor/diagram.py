@@ -34,6 +34,18 @@ _EXPLAIN_EXISTING = re.compile(
     r"(?:схем\w*|диаграмм\w*|diagram)\b",
     re.IGNORECASE,
 )
+_BOARD_REFERENCE = re.compile(
+    r"\b(?:продолжи(?:те|ть)?|дополни(?:те|ть)?|уточни(?:те|ть)?|"
+    r"(?:эт\w*|той же|текущ\w*|предыдущ\w*)\s+(?:схем\w*|диаграмм\w*|доск\w*)|"
+    r"(?:схем\w*|диаграмм\w*|доск\w*).{0,30}(?:текущей|предыдущей)(?=[.!?]*\s*$)|"
+    r"(?:continue|extend|refine)\s+(?:this|the|our)\s+(?:diagram|board)|"
+    r"(?:this|current|same|previous)\s+(?:diagram|board))\b",
+    re.IGNORECASE,
+)
+
+
+def refers_to_board(text: str) -> bool:
+    return bool(_BOARD_REFERENCE.search(text))
 
 
 def requests_diagram(text: str) -> bool:
@@ -49,7 +61,7 @@ class DiagramNode(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     label: str = Field(min_length=1, max_length=56)
     column: int = Field(ge=0, le=4)
-    shape: Literal["auto", "rectangle", "circle", "diamond", "pill", "parallelogram"] = "auto"
+    shape: Literal["auto", "rectangle", "circle", "diamond", "pill", "parallelogram", "layer", "tensor"] = "auto"
     latex: str = Field(max_length=120)
 
 
@@ -81,7 +93,15 @@ NODE_STYLES = {
     "diamond": Style(fill="#fff3d8", stroke="#956926"),
     "pill": Style(fill="#e7f6ee", stroke="#34785f"),
     "parallelogram": Style(fill="#e9f1fc", stroke="#45699b"),
+    "layer": Style(fill="#eee9fb", stroke="#5b4a9a"),
+    "tensor": Style(fill="#e4f4f4", stroke="#30777e"),
 }
+TENSOR_LABEL = re.compile(r"\b(?:тензор\w*|карт[аы]\s+признаков|tensor|feature maps?)\b", re.IGNORECASE)
+LAYER_LABEL = re.compile(
+    r"\b(?:сло[йяеиёв]\w*|св[её]ртк\w*|энкод\w*|декод\w*|кодиров\w*|"
+    r"layer|convolution\w*|encoder|decoder|pooling)\b",
+    re.IGNORECASE,
+)
 
 
 class Diagram(BaseModel):
@@ -111,11 +131,17 @@ class Diagram(BaseModel):
             row = rows[node.column] + (max(counts.values()) - counts[node.column]) / 2
             rows[node.column] += 1
             shape = node.shape
+            if shape in ("auto", "rectangle"):
+                if TENSOR_LABEL.search(node.label):
+                    shape = "tensor"
+                elif LAYER_LABEL.search(node.label):
+                    shape = "layer"
             if shape == "auto":
                 shape = "pill" if node.column in (columns[0], columns[-1]) else "rectangle"
             height = 108 if shape in ("circle", "diamond") else 80
             nodes.append(Element(
-                id=f"{prefix}-node-{i}", kind=shape, label=node.label, latex=node.latex,
+                id=f"{prefix}-node-{i}", kind="neural_network_layer" if shape == "layer" else shape,
+                label=node.label, latex=node.latex,
                 x=48 + 288 * columns.index(node.column), y=top + 180 * row + (108 - height) / 2,
                 width=182, height=height, style=NODE_STYLES[shape],
             ))

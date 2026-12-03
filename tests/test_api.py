@@ -86,7 +86,7 @@ class StubModel:
         self.draw = draw
         self.narration_input = None
 
-    async def complete(self, messages, tools, on_text, *, response_schema=None, thinking=False):
+    async def complete(self, messages, tools, on_text, *, response_schema=None, thinking=False, max_tokens=None):
         if response_schema:
             self.narration_input = json.loads(messages[-1]["content"])["answer"]
             if self.segments is None:
@@ -112,7 +112,7 @@ def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_pat
             wav = super().synthesize(text, name)
             return b"broken" if len(self.synthesized) == 3 else wav
 
-    segments = [{"text": f"Следующая фраза номер {i}.", "focus": 0} for i in range(8)]
+    segments = [{"text": f"Следующая фраза номер {i}.", "focus": 0} for i in range(12)]
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         voice = FlakyVoice()
@@ -131,13 +131,13 @@ def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_pat
                 if event["type"] == "done":
                     break
             assert len(clips) == 1
-            assert [cue["start_ms"] for cue in clips[0]["cues"]] == list(range(450, 1571, 160))
-            assert clips[0]["duration_ms"] == 1990
+            assert [cue["start_ms"] for cue in clips[0]["cues"]] == list(range(450, 2211, 160))
+            assert clips[0]["duration_ms"] == 2630
             with wave.open(BytesIO(base64.b64decode(clips[0]["wav"]))) as track:
                 assert track.getframerate() == 24000
                 track.setpos(10800)
                 assert track.readframes(1) == b"\x34\x08"
-                track.setpos(24 * 1570)
+                track.setpos(24 * 2210)
                 assert track.readframes(1) == b"\x34\x08"
                 track.setpos(0)
                 assert track.readframes(10800) == bytes(21600)
@@ -145,7 +145,7 @@ def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_pat
                 assert track.readframes(9600) == bytes(19200)
             assert voice.synthesized[2] == voice.synthesized[3]
             assert voice.synthesized[-1] == segments[-1]["text"]
-            assert len(voice.synthesized) == 9
+            assert len(voice.synthesized) == 13
 
 
 def test_narration_failure_preserves_text_and_muted_turn_does_not_request_narration(tmp_path):

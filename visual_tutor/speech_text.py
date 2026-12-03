@@ -5,6 +5,9 @@ from collections import deque
 
 MATH_SPAN = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]|(?<!\\)\$\$(.*?)\$\$|(?<!\\)\$([^$\n]+)\$", re.DOTALL)
 MATH_TOKEN = re.compile(r"\\[A-Za-z]+|\d+(?:\.\d+)?|[A-Z](?![a-z])|[A-Za-z]+|[А-Яа-яЁё]+|\S")
+BARE_INDEX = re.compile(r"(?<![\w\\])(?:[A-Z]{1,4}|[a-z])(?:[_^](?:\{[A-Za-z0-9]+\}|[A-Za-z0-9]+))+(?!\w)")
+LATIN_TOKEN = r"[A-Za-z][A-Za-z0-9]*(?:[-.'’][A-Za-z0-9]+)*"
+LATIN_RUN = re.compile(rf"(?<![A-Za-z0-9]){LATIN_TOKEN}(?: +{LATIN_TOKEN})*")
 NUMBER = re.compile(r"\b(\d+)[.,](\d+)\b")
 TOKEN_INFLECTION = re.compile(r"\bтокен(?:ами|ах|ам|ов|ом|а|у|е|ы)?\b", re.IGNORECASE)
 INITIALISM = re.compile(r"\b([A-Z]{2,})(?:[-‑–]?(\d+))?\b")
@@ -302,6 +305,8 @@ class _Math:
             if not value:
                 return ""
             if token == "_":
+                if not self.english:
+                    value = {"model": "модели", "pred": "прогноза", "data": "данных"}.get(value, value)
                 return ("subscript " if self.english else "с индексом ") + value
             if value in ("2", "3"):
                 return SYMBOLS["²" if value == "2" else "³"][self.english]
@@ -336,7 +341,7 @@ def speak_math(text: str, english: bool) -> str:
     return FORMULA_IN_TEXT[english] if formula.unsupported else result
 
 
-def normalize(text: str, language: str = "ru") -> str:
+def normalize(text: str, language: str = "ru", *, preserve_english: bool = False) -> str:
     english = language == "en"
     text = re.sub(r"(?s)```.*?(?:```|$)|~~~.*?(?:~~~|$)|<svg\b.*?(?:</svg\s*>|$)", " ", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
@@ -350,6 +355,7 @@ def normalize(text: str, language: str = "ru") -> str:
         )
     if MATH_COMMAND.search(text):
         text = RAW_FORMULA.sub(lambda match: f" {speak_math(match[0], english)} ", text)
+    text = BARE_INDEX.sub(lambda match: f" {speak_math(match[0], english)} ", text)
     text = re.sub(
         r"\^\s*(?:\{([23])\}|([23])(?!\d))",
         lambda match: f" {SYMBOLS['²' if (match[1] or match[2]) == '2' else '³'][english]} ",
@@ -360,8 +366,18 @@ def normalize(text: str, language: str = "ru") -> str:
     text = NUMBER.sub(lambda match: _decimal(match, english), text)
     if not english:
         text = TOKEN_INFLECTION.sub(lambda match: match[0][:2] + "\u0301" + match[0][2:], text)
-        text = WORDS.sub(lambda match: TERM_PRONUNCIATION[match[0].casefold()], text)
+        if not preserve_english:
+            text = WORDS.sub(lambda match: TERM_PRONUNCIATION[match[0].casefold()], text)
         text = re.sub(r"\b[QKV]\b", lambda match: RUSSIAN_LETTERS[match[0].lower()], text)
-    text = INITIALISM.sub(lambda match: _spell_initialism(match, english), text)
+    if english or not preserve_english:
+        text = INITIALISM.sub(lambda match: _spell_initialism(match, english), text)
     text = " ".join(re.sub(r"[#`$*_{}|\[\]\\]", " ", text).split())
     return re.sub(r"\s+([,.!?;:])", r"\1", text)
+
+
+def russian_pronunciation(text: str) -> str:
+    spoken = normalize(text, "ru")
+    return LATIN_RUN.sub(
+        lambda match: " ".join(INITIALISM_LETTERS.get(char.lower(), char) for char in match[0] if char != " "),
+        spoken,
+    )

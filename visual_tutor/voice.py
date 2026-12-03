@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 
-from .speech_text import normalize
+from .speech_text import LATIN_RUN, normalize, russian_pronunciation
 
 SAMPLE_RATE = 16_000
 NARRATION_RATE = 24_000
@@ -44,7 +44,7 @@ def narration_pcm(wav: bytes) -> bytes:
         frames = sound.getnframes()
         if (
             sound.getnchannels() != 1 or sound.getsampwidth() != 2
-            or not 8000 <= rate <= 48000 or not 0 < frames <= rate * 35
+            or not 8000 <= rate <= 48000 or not 0 < frames <= rate * 55
         ):
             raise ValueError("Invalid narration PCM format or duration")
         pcm = sound.readframes(frames)
@@ -114,11 +114,41 @@ class Voice:
             return " ".join(segment.text.strip() for segment in segments).strip()
 
     def synthesize(self, text: str, name: str) -> bytes:
-        if name not in self.describe()["voices"]:
+        available = self.describe()["voices"]
+        if name not in available:
             raise ValueError("Selected local voice is unavailable.")
-        text = normalize(text, name)
+        text = normalize(text, name, preserve_english=name == "ru")
         if not text:
             return b""
+        if name != "ru" or not LATIN_RUN.search(text):
+            return self._synthesize_text(text, name)
+
+        parts = []
+        cursor = 0
+        for match in LATIN_RUN.finditer(text):
+            if preceding := text[cursor:match.start()].strip():
+                parts.append((preceding, "ru"))
+            parts.append((match[0], "en"))
+            cursor = match.end()
+        if ending := text[cursor:].strip():
+            parts.append((ending, "ru"))
+
+        pcm = bytearray()
+        for part, language in parts:
+            if not any(character.isalnum() for character in part):
+                continue
+            if language == "en":
+                if "en" in available:
+                    try:
+                        pcm.extend(narration_pcm(self._synthesize_text(normalize(part, "en"), "en")))
+                        continue
+                    except (ValueError, RuntimeError, ImportError, OSError, wave.Error, EOFError) as exc:
+                        LOG.warning("English voice insert failed (%s)", type(exc).__name__)
+                part = russian_pronunciation(part)
+            pcm.extend(narration_pcm(self._synthesize_text(part, "ru")))
+        return encode_wav(pcm, NARRATION_RATE)
+
+    def _synthesize_text(self, text: str, name: str) -> bytes:
         if name == "ru" and self.silero_url:
             try:
                 with httpx.Client(trust_env=False, timeout=httpx.Timeout(8, connect=1)) as http:

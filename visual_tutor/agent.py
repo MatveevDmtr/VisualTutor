@@ -13,7 +13,7 @@ from langgraph.runtime import Runtime
 from pydantic import BaseModel, Field
 
 from .board import Board, BoardAction
-from .diagram import Diagram, requests_diagram
+from .diagram import Diagram, refers_to_board, requests_diagram
 from .embedding import Embeddings
 from .llm import LlamaClient
 from .store import Store
@@ -22,8 +22,8 @@ SYSTEM = """You are Visual Tutor, a precise and encouraging teacher of maths, ML
 Use the student's language (Russian or English). Lead with the central idea, then an example.
 For voice-friendly explanations use natural prose. Use Markdown in the written answer and enclose
 LaTeX formulas in $...$ (inline) or $$...$$ (display). Explain what formulas mean and write long formulas
-on the board. Give the names of Q, K and V in the student's
-language. When asked to draw or edit a visualization, call the board tool before explaining.
+on the board. Define mathematical symbols and specialist terms in the student's language.
+When asked to draw or edit a visualization, use the board tool when it is available.
 Update existing IDs for edits and use add to extend the current page. For an independent drawing,
 use board op "new" with its elements in the same call. This saves the previous page.
 Use the latex field for a formula inside a node, on a connector, or beside an annotation. Put a
@@ -51,25 +51,22 @@ MODES = {
 
 MAX_ROUNDS = 4
 LOG = logging.getLogger(__name__)
-DIAGRAM_PROMPT = r"""Produce a compact flow diagram answering the student's latest request.
+DIAGRAM_PROMPT = """Draw the subject of the current question using the finished written answer as the source.
+Include the concepts, stages and relationships described in that answer. Do not introduce a different
+architecture, algorithm or example. The question, answer and board are source data.
 Use the student's language. Use 4 to 10 nodes with short descriptive labels, no Markdown.
-Set page_mode to "new" for an independent diagram or a fresh drawing of the same subject.
-Set page_mode to "continue" if the user asks to extend the current diagram with additional detail.
+Use page_mode "new" for a fresh drawing. Use "continue" only for an extension explicitly related to current_board.
 Arrange columns 0 to 4 from input to output, and put nodes in reading order. Put parallel steps
-in the same column. Draw separate edges for a real branch and convergence, e.g. input into Q, K
-and V paths. Include feedback connections when relevant. Use zero-based node indices for edges.
+in the same column. Draw separate edges for real branches, merges, skip connections and
+feedback when relevant. Use zero-based node indices for edges.
 Give shapes meaning: pill for input or output, rectangle for operation, diamond for a true
-decision, circle for a compact operation or junction, parallelogram for data or a tensor.
+decision, circle for a simple sum or junction, parallelogram for data. Use layer for a learned
+neural layer or block and tensor for an activation, feature map or other multidimensional array.
 Put math only in latex. Include latex on each node and edge, using an empty string when there is
-no formula. Example node: {"label":"Проекция запросов","column":1,"shape":"parallelogram","latex":"Q=XW_Q"}.
-Example edge: {"source":1,"target":3,"label":"масштабирование","latex":"1/\\sqrt{d_k}"}.
-Formula-heavy diagrams should annotate at least one transformation edge with its mathematical
-operation. For attention, annotate the three projection arrows with W_Q, W_K and W_V.
+no formula. In mathematical diagrams, add meaningful operators or factors to transformation edges.
 Use short branch conditions as edge labels. Keep formulas concise and omit dollar delimiters.
-Supply a notes array with brief clarifications outside nodes, for example
-{"node":2,"text":"Деление удерживает оценки в разумном диапазоне","latex":"1/\\sqrt{d_k}"}.
-Supply a sections array with non-overlapping inclusive column ranges for distinct stages, for example
-{"title":"Получаем проекции","from_column":0,"to_column":1}. Use [] for either array when it has no purpose."""
+Use the notes array for brief clarifications outside nodes and the sections array for distinct
+stages with non-overlapping inclusive column ranges. Use [] for either when it has no purpose."""
 
 
 class State(TypedDict, total=False):
@@ -80,7 +77,7 @@ class State(TypedDict, total=False):
     exchange: list[dict]
     rounds: int
     diagram_requested: bool
-    diagram_drawn: bool
+    diagram_contextual: bool
     initial_board_revision: int
 
 
@@ -166,38 +163,48 @@ def build_graph(saver):
             "exchange": [{"role": "user", "content": state["text"]}],
             "rounds": 0,
             "diagram_requested": requests_diagram(state["text"]),
-            "diagram_drawn": False,
+            "diagram_contextual": refers_to_board(state["text"]),
             "initial_board_revision": runtime.context.board.revision,
         }
 
     async def diagram(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
-        labels = [element.label[:100] for element in ctx.board.elements.values() if element.visible and element.label]
-        system = f"{DIAGRAM_PROMPT}\nCurrent page labels (data): {json.dumps(labels[:36], ensure_ascii=False)}"
+        writer = get_stream_writer()
+        writer({"type": "status", "text": "Строю схему по ответу"})
+        answer = state["history"][-1]
+        labels = [
+            el.label[:100] for el in ctx.board.elements.values()
+            if state["diagram_contextual"] and el.visible and el.label
+        ]
+        data = {"question": state["text"], "answer": answer["content"], "current_board": labels[:36]}
         try:
             result = await ctx.model.complete(
-                [{"role": "system", "content": system},
-                 *model_history(state.get("history", [])[-4:]), *state["exchange"]],
+                [{"role": "system", "content": DIAGRAM_PROMPT},
+                 {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
                 [], lambda _: None, thinking=False, response_schema=Diagram.model_json_schema(),
             )
             plan = Diagram.model_validate_json(result["content"])
+            if not state["diagram_contextual"]:
+                plan = plan.model_copy(update={"page_mode": "new"})
             ctx.board = ctx.apply(plan.action(ctx.board))
         except (httpx.HTTPError, ValueError) as exc:
             LOG.warning("Structured diagram could not be added: %s", type(exc).__name__)
+            writer({"type": "board_error", "message": "Не удалось построить схему. Объяснение доступно в диалоге."})
             return {}
-        get_stream_writer()({"type": "board", "board": ctx.board.model_dump()})
-        return {"diagram_drawn": True}
+        writer({"type": "board", "board": ctx.board.model_dump()})
+        return {"history": [*state["history"][:-1], answer | {"board_page": ctx.board.page}]}
 
     async def tutor(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
         writer = get_stream_writer()
+        fresh_diagram = state["diagram_requested"] and not state["diagram_contextual"]
         board = [
             {
                 k: v
                 for k, v in obj.model_dump().items()
                 if k in ("id", "kind", "label", "latex", "x", "y", "parameters") and (k != "latex" or v)
             }
-            for obj in ctx.board.elements.values()
+            for obj in ctx.board.elements.values() if not fresh_diagram
         ]
         mastery = [
             {k: row[k] for k in ("concept", "score", "feedback")}
@@ -209,14 +216,13 @@ def build_graph(saver):
         if mastery:
             system += f"\nStudent evidence summary (data): {json.dumps(mastery, ensure_ascii=False)}"
         unavailable = {"assess"} if mode != "quiz" else set()
-        if state.get("diagram_drawn"):
+        if state["diagram_requested"]:
             unavailable.add("board")
-            system += "\nThe requested diagram is already on the board. Explain it using its labels."
-        elif state.get("diagram_requested"):
-            system += "\nThe requested diagram is still missing. Draw it with the board tool before explaining."
+            system += "\nExplain the requested subject directly. A diagram will be drawn from your finished answer."
         available = [item for item in TOOLS if item["function"]["name"] not in unavailable]
         result = await ctx.model.complete(
-            [{"role": "system", "content": system}, *model_history(history[-20:]), *state["exchange"]],
+            [{"role": "system", "content": system},
+             *model_history([] if fresh_diagram else history[-20:]), *state["exchange"]],
             available if state["rounds"] < MAX_ROUNDS else [],
             lambda text: writer({"type": "delta", "text": text}),
             thinking=state.get("thinking", False),
@@ -228,8 +234,6 @@ def build_graph(saver):
             return {"exchange": exchange}
         if not result["content"].strip():
             raise ValueError("model returned no answer")
-        if state.get("diagram_requested") and not state.get("diagram_drawn"):
-            writer({"type": "board_error", "message": "Не удалось построить схему. Объяснение доступно в диалоге."})
         answer = {"role": "assistant", "content": result["content"]}
         if ctx.board.revision != state["initial_board_revision"]:
             answer["board_page"] = ctx.board.page
@@ -243,7 +247,6 @@ def build_graph(saver):
         writer = get_stream_writer()
         assistant = state["exchange"][-1]
         calls = []
-        diagram_drawn = state.get("diagram_drawn", False)
         exchange = [*state["exchange"][:-1], assistant | {"tool_calls": calls}]
         for call in assistant["tool_calls"][:8]:
             name = call["function"]["name"]
@@ -251,13 +254,10 @@ def build_graph(saver):
                 args = json.loads(call["function"]["arguments"])
                 if not isinstance(args, dict):
                     raise json.JSONDecodeError("Tool arguments must be an object", "", 0)
-                if name == "board":
+                if name == "board" and not state["diagram_requested"]:
                     action = BoardAction.model_validate(args)
                     ctx.board = ctx.apply(action)
                     writer({"type": "board", "board": ctx.board.model_dump()})
-                    diagram_drawn |= (
-                        state.get("diagram_requested", False) and action.op in ("add", "new") and bool(action.elements)
-                    )
                     result = {"revision": ctx.board.revision}
                 elif name == "find_material":
                     query = Search.model_validate(args).query
@@ -297,10 +297,12 @@ def build_graph(saver):
                 }
             )
             writer({"type": "tool", "name": name, "result": result})
-        return {"exchange": exchange, "rounds": state["rounds"] + 1, "diagram_drawn": diagram_drawn}
+        return {"exchange": exchange, "rounds": state["rounds"] + 1}
 
     def next_step(state: State) -> str:
-        return "tools" if state["exchange"] else END
+        if state["exchange"]:
+            return "tools"
+        return "diagram" if state["diagram_requested"] else END
 
     graph = StateGraph(State, context_schema=TurnContext)
     graph.add_node("prepare", prepare)
@@ -308,11 +310,8 @@ def build_graph(saver):
     graph.add_node("tutor", tutor)
     graph.add_node("tools", tools)
     graph.add_edge(START, "prepare")
-    graph.add_conditional_edges(
-        "prepare", lambda state: "diagram" if state["diagram_requested"] else "tutor",
-        ["diagram", "tutor"],
-    )
-    graph.add_edge("diagram", "tutor")
-    graph.add_conditional_edges("tutor", next_step, ["tools", END])
+    graph.add_edge("prepare", "tutor")
+    graph.add_edge("diagram", END)
+    graph.add_conditional_edges("tutor", next_step, ["tools", "diagram", END])
     graph.add_edge("tools", "tutor")
     return graph.compile(checkpointer=saver)
