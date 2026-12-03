@@ -107,8 +107,11 @@ async def test_drawing_request_in_chat_creates_scene_when_model_never_calls_a_to
             if response_schema:
                 return {"role": "assistant", "content": json.dumps({
                     "page_mode": self.page_mode,
-                    "nodes": [{"label": "Запросы", "column": 0}, {"label": "Веса", "column": 1}],
-                    "edges": [{"source": 0, "target": 1}],
+                    "nodes": [{"label": "Запросы", "column": 0, "latex": "Q"},
+                              {"label": "Веса", "column": 1, "latex": ""}],
+                    "edges": [{"source": 0, "target": 1, "latex": ""}],
+                    "sections": [],
+                    "notes": [],
                 })}
             on_text("На схеме запросы задают веса.")
             return {"role": "assistant", "content": "На схеме запросы задают веса."}

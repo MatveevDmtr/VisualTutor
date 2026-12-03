@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .board import Board, BoardAction, Element
+from .board import Board, BoardAction, Element, Style
 
 _REQUEST = re.compile(
     r"\b(?:нарисуй(?:те)?|изобрази(?:те)?|draw|sketch)\b"
@@ -48,13 +48,40 @@ def requests_diagram(text: str) -> bool:
 class DiagramNode(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     label: str = Field(min_length=1, max_length=56)
-    column: int = Field(ge=0, le=3)
+    column: int = Field(ge=0, le=4)
+    shape: Literal["auto", "rectangle", "circle", "diamond", "pill", "parallelogram"] = "auto"
+    latex: str = Field(max_length=120)
 
 
 class DiagramEdge(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     source: int = Field(ge=0, le=11)
     target: int = Field(ge=0, le=11)
+    label: str = Field(default="", max_length=36)
+    latex: str = Field(max_length=120)
+
+
+class DiagramSection(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: str = Field(min_length=1, max_length=60)
+    from_column: int = Field(ge=0, le=4)
+    to_column: int = Field(ge=0, le=4)
+
+
+class DiagramNote(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    node: int = Field(ge=0, le=11)
+    text: str = Field(min_length=1, max_length=86)
+    latex: str = Field(max_length=120)
+
+
+NODE_STYLES = {
+    "rectangle": Style(fill="#f0eafa", stroke="#645290"),
+    "circle": Style(fill="#fff0e5", stroke="#9a5c37"),
+    "diamond": Style(fill="#fff3d8", stroke="#956926"),
+    "pill": Style(fill="#e7f6ee", stroke="#34785f"),
+    "parallelogram": Style(fill="#e9f1fc", stroke="#45699b"),
+}
 
 
 class Diagram(BaseModel):
@@ -62,9 +89,11 @@ class Diagram(BaseModel):
     page_mode: Literal["new", "continue"] = "new"
     nodes: list[DiagramNode] = Field(min_length=2, max_length=12)
     edges: list[DiagramEdge] = Field(min_length=1, max_length=20)
+    sections: list[DiagramSection] = Field(max_length=3)
+    notes: list[DiagramNote] = Field(max_length=4)
 
     def action(self, board: Board) -> BoardAction:
-        links = list(dict.fromkeys((edge.source, edge.target) for edge in self.edges))
+        links = {(edge.source, edge.target): edge for edge in self.edges}
         if any(source == target or max(source, target) >= len(self.nodes) for source, target in links):
             raise ValueError("diagram edges must connect two different existing nodes")
 
@@ -72,25 +101,62 @@ class Diagram(BaseModel):
         top = max(
             (element.y + element.height + 70 for element in board.elements.values()
              if self.page_mode == "continue" and element.visible and element.kind not in ("connector", "graph_edge")),
-            default=50,
+            default=68,
         )
         columns = sorted({node.column for node in self.nodes})
         counts = Counter(node.column for node in self.nodes)
         rows: Counter[int] = Counter()
-        elements: list[Element] = []
+        nodes: list[Element] = []
         for i, node in enumerate(self.nodes):
             row = rows[node.column] + (max(counts.values()) - counts[node.column]) / 2
             rows[node.column] += 1
-            elements.append(Element(
-                id=f"{prefix}-node-{i}", kind="rectangle", label=node.label,
-                x=45 + 250 * columns.index(node.column), y=top + 108 * row, width=195, height=72,
+            shape = node.shape
+            if shape == "auto":
+                shape = "pill" if node.column in (columns[0], columns[-1]) else "rectangle"
+            height = 108 if shape in ("circle", "diamond") else 80
+            nodes.append(Element(
+                id=f"{prefix}-node-{i}", kind=shape, label=node.label, latex=node.latex,
+                x=48 + 288 * columns.index(node.column), y=top + 180 * row + (108 - height) / 2,
+                width=182, height=height, style=NODE_STYLES[shape],
             ))
-        for i, (source, target) in enumerate(links):
-            elements.append(Element(
-                id=f"{prefix}-edge-{i}", kind="connector",
-                source=elements[source].id, target=elements[target].id,
+        connectors = [
+            Element(
+                id=f"{prefix}-edge-{i}", kind="connector", label=edge.label, latex=edge.latex,
+                source=nodes[edge.source].id, target=nodes[edge.target].id,
+            )
+            for i, edge in enumerate(links.values())
+        ]
+        notes = {}
+        for note in self.notes:
+            if note.node >= len(nodes) or note.node in notes:
+                continue
+            anchor = nodes[note.node]
+            notes[note.node] = Element(
+                id=f"{prefix}-note-{note.node}", kind="annotation", label=note.text, latex=note.latex,
+                x=anchor.x, y=anchor.y + anchor.height + 9, width=anchor.width, height=55,
+            )
+        groups = []
+        grouped_columns = set()
+        for section in self.sections:
+            span = set(range(section.from_column, section.to_column + 1))
+            indices = [i for i, node in enumerate(self.nodes) if node.column in span]
+            if not indices or span & grouped_columns:
+                continue
+            bounds = [nodes[i] for i in indices] + [notes[i] for i in indices if i in notes]
+            x = min(item.x for item in bounds) - 16
+            y = min(item.y for item in bounds) - 37
+            width = max(item.x + item.width for item in bounds) + 16 - x
+            height = max(item.y + item.height for item in bounds) + 14 - y
+            if height > 1200:
+                continue
+            groups.append(Element(
+                id=f"{prefix}-group-{len(groups)}", kind="group", label=section.title,
+                x=x, y=y, width=width, height=height,
+                members=[nodes[i].id for i in indices],
+                style=Style(fill="#f5f2fa", stroke="#a69abc"),
             ))
+            grouped_columns.update(span)
         return BoardAction(
             op="new" if self.page_mode == "new" else "add",
-            elements=elements, expected_revision=board.revision,
+            elements=[*groups, *nodes, *connectors, *notes.values()], expected_revision=board.revision,
         )

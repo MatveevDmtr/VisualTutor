@@ -4,6 +4,7 @@ export type Evidence = { concept: string; score: number; feedback: string; evide
 export type DocumentItem = { id: string; title: string; chunks: number };
 export type Element = {
   id: string; kind: string; label: string; x: number; y: number; width: number; height: number;
+  latex?: string;
   visible: boolean; highlighted: boolean; source: string | null; target: string | null;
   members: string[]; values: number[][]; simulation: string | null; parameters: Record<string, number>;
   style: { fill: string; stroke: string }; animation: string | null;

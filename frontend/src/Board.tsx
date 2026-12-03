@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import katex from "katex";
 import "katex/dist/katex.min.css";
 import type { Board as Scene, Element } from "./types";
@@ -86,29 +86,83 @@ function Pendulum({ el }: { el: Element }) {
   </>;
 }
 
+function isConnector(el: Element) {
+  return el.kind === "connector" || el.kind === "graph_edge";
+}
+
 function edgeDistance(el: Element, dx: number, dy: number) {
   if (el.kind === "circle" || el.kind === "graph_node") {
     return 1 / Math.hypot(2 * dx / el.width, 2 * dy / el.height);
   }
+  if (el.kind === "diamond") return 1 / (2 * Math.abs(dx) / el.width + 2 * Math.abs(dy) / el.height);
   return Math.min(el.width / (2 * Math.abs(dx)), el.height / (2 * Math.abs(dy)));
+}
+
+function Formula({ latex }: { latex: string }) {
+  const html = useMemo(() => {
+    const raw = latex.trim();
+    // Some structured model responses escape every TeX command twice.
+    const source = /(?<!\\)\\[A-Za-z]/.test(raw) ? raw : raw.replace(/(?<!\\)\\\\(?=[A-Za-z]{2})/g, "\\");
+    const delimited = source.match(/^\$\$([\s\S]+)\$\$$|^\$([^$]+)\$$|^\\\(([\s\S]+)\\\)$|^\\\[([\s\S]+)\\\]$/);
+    return katex.renderToString(delimited?.slice(1).find(Boolean) ?? source, {
+      throwOnError: false, trust: false, maxExpand: 200, maxSize: 5, strict: "ignore",
+    });
+  }, [latex]);
+  return <span className="board-formula" dangerouslySetInnerHTML={{__html:html}}/>;
+}
+
+function Connector({ el, from, to, elements, focused }: {
+  el: Element; from: Element; to: Element; elements: Scene["elements"]; focused: boolean;
+}) {
+  const cx = from.x + from.width / 2, cy = from.y + from.height / 2;
+  const tx = to.x + to.width / 2, ty = to.y + to.height / 2;
+  const dx = tx - cx, dy = ty - cy;
+  if (!dx && !dy) return null;
+  const start = edgeDistance(from, dx, dy), end = edgeDistance(to, dx, dy) + 3 / Math.hypot(dx, dy);
+  const horizontal = el.kind === "connector" && Math.abs(dx) > (from.width + to.width) / 2 + 8;
+  const sign = Math.sign(dx);
+  const x1 = horizontal ? cx + sign * (from.width / 2 - (from.kind === "parallelogram" ? 8 : 0)) : cx + start * dx;
+  const x2 = horizontal ? tx - sign * (to.width / 2 + (to.kind === "parallelogram" ? -5 : 3)) : tx - end * dx;
+  const y1 = horizontal ? cy : cy + start * dy;
+  const y2 = horizontal ? ty : ty - end * dy;
+  const middle = (x1 + x2) / 2;
+  let path = horizontal ? `M${x1},${y1} C${middle},${y1} ${middle},${y2} ${x2},${y2}` : `M${x1},${y1} L${x2},${y2}`;
+  let labelY = (y1 + y2) / 2;
+  if (horizontal && Math.abs(x2 - x1) > 230) {
+    const obstacles = Object.values(elements).filter(item => item.visible && item.kind !== "group" && !isConnector(item)
+      && item.id !== from.id && item.id !== to.id
+      && item.x + item.width > Math.min(x1, x2) && item.x < Math.max(x1, x2));
+    if (obstacles.some(item => item.y + item.height >= Math.min(y1, y2) && item.y <= Math.max(y1, y2))) {
+      const above = Math.min(y1, y2, ...obstacles.map(item => item.y)) - 30;
+      const below = Math.max(y1, y2, ...obstacles.map(item => item.y + item.height)) + 29;
+      const distance = (y: number) => Math.abs(y - y1) + Math.abs(y - y2);
+      labelY = distance(above) < distance(below) ? above : below;
+      const bend = 74 * sign;
+      path = `M${x1},${y1} C${x1+bend/2},${y1} ${x1+bend/2},${labelY} ${x1+bend},${labelY}`
+        + ` L${x2-bend},${labelY} C${x2-bend/2},${labelY} ${x2-bend/2},${y2} ${x2},${y2}`;
+    }
+  }
+  const captionHeight = el.latex && el.label ? 43 : 28;
+  const captionX = horizontal ? middle - 64 : middle + 10;
+  const captionY = labelY - (horizontal ? captionHeight + 4 : captionHeight / 2);
+  return <g data-object={el.id} data-kind={el.kind}>
+    {focused && <path data-narration-focus={el.id} aria-hidden="true" className="narration-edge" d={path} fill="none"/>}
+    <path d={path} fill="none" stroke={el.style.stroke} strokeWidth={2} markerEnd="url(#arrowhead)"/>
+    {(el.label || el.latex) && <foreignObject x={captionX} y={captionY} width={128} height={captionHeight}>
+      <div className="edge-caption">
+        {el.label && <span>{el.label}</span>}
+        {el.latex && <Formula latex={el.latex}/>}
+      </div>
+    </foreignObject>}
+  </g>;
 }
 
 function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["elements"]; focused: boolean }) {
   if (!el.visible) return null;
-  if (el.kind === "connector" || el.kind === "graph_edge") {
+  if (isConnector(el)) {
     const from = el.source ? elements[el.source] : null, to = el.target ? elements[el.target] : null;
     if (!from?.visible || !to?.visible) return null;
-    const cx = from.x + from.width / 2, cy = from.y + from.height / 2;
-    const tx = to.x + to.width / 2, ty = to.y + to.height / 2;
-    const dx = tx - cx, dy = ty - cy;
-    if (!dx && !dy) return null;
-    const start = edgeDistance(from, dx, dy), end = edgeDistance(to, dx, dy) + 3 / Math.hypot(dx, dy);
-    const x1 = cx + start * dx, y1 = cy + start * dy, x2 = tx - end * dx, y2 = ty - end * dy;
-    return <g data-object={el.id}>
-      {focused && <line data-narration-focus={el.id} aria-hidden="true" className="narration-edge"
-        x1={x1} y1={y1} x2={x2} y2={y2}/>}
-      <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={el.style.stroke} strokeWidth={2}
-      markerEnd="url(#arrowhead)"/><text x={(x1+x2)/2} y={(y1+y2)/2-6} className="axis-label">{el.label}</text></g>;
+    return <Connector el={el} from={from} to={to} elements={elements} focused={focused}/>;
   }
   let shape;
   const opts = { fill: el.style.fill, stroke: el.style.stroke, strokeWidth: 1.8 };
@@ -117,26 +171,41 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
   else if (["matrix","tensor","heatmap"].includes(el.kind)) shape=<Grid el={el}/>;
   else if (el.kind === "vector_field") shape=<VectorField el={el}/>;
   else if (el.kind === "equation") {
-    const html = katex.renderToString(el.label, {throwOnError:false, trust:false, maxExpand:200});
     shape=<foreignObject width={el.width} height={el.height}>
-      <div className="board-equation" dangerouslySetInnerHTML={{__html:html}}/>
+      <div className="board-equation"><Formula latex={el.latex || el.label}/></div>
     </foreignObject>;
+  } else if (el.kind === "group") {
+    shape=<>
+      <rect width={el.width} height={el.height} rx={17} {...opts}/>
+      <foreignObject x={14} y={7} width={Math.max(1, el.width - 28)} height={27}>
+        <div className="board-group-label">{el.label}</div>
+      </foreignObject>
+    </>;
   } else if (["text","legend","annotation"].includes(el.kind)) {
-    shape=<foreignObject width={el.width} height={el.height}><div className={`board-label ${el.kind}`}>{el.label}</div></foreignObject>;
+    shape=<foreignObject width={el.width} height={el.height}>
+      <div className={`board-label ${el.kind}`}>{el.label && <span>{el.label}</span>}
+        {el.latex && <Formula latex={el.latex}/>}
+      </div>
+    </foreignObject>;
   } else {
     shape=<>
       {["circle","graph_node"].includes(el.kind)
         ? <ellipse cx={el.width/2} cy={el.height/2} rx={el.width/2} ry={el.height/2} {...opts}/>
         : el.kind==="arrow" ? <line x1={0} y1={el.height/2} x2={el.width-5} y2={el.height/2}
             stroke={el.style.stroke} strokeWidth={2} markerEnd="url(#arrowhead)"/>
-        : <rect width={el.width} height={el.height} rx={el.kind==="neural_network_layer" ? 18 : 10} {...opts}
-            fillOpacity={el.kind==="group" ? .15 : 1} strokeDasharray={el.kind==="group" ? "4 5" : undefined}/>}
+        : el.kind==="diamond" ? <polygon points={`${el.width/2},0 ${el.width},${el.height/2} ${el.width/2},${el.height} 0,${el.height/2}`} {...opts} strokeLinejoin="round"/>
+        : el.kind==="parallelogram" ? <polygon points={`18,0 ${el.width},0 ${el.width-18},${el.height} 0,${el.height}`} {...opts} strokeLinejoin="round"/>
+        : <rect width={el.width} height={el.height}
+            rx={el.kind==="pill" ? el.height/2 : el.kind==="neural_network_layer" ? 18 : 11} {...opts}/>}
       <foreignObject width={el.width} height={el.height}>
-        <div className="object-label">{el.label || (el.kind==="image" ? "Изображение" : "")}</div>
+        <div className="object-label">
+          <span>{el.label || (el.kind==="image" ? "Изображение" : "")}</span>
+          {el.latex && <Formula latex={el.latex}/>}
+        </div>
       </foreignObject>
     </>;
   }
-  return <g transform={`translate(${el.x} ${el.y})`} data-object={el.id}>
+  return <g transform={`translate(${el.x} ${el.y})`} data-object={el.id} data-kind={el.kind}>
     <g className={`${el.highlighted?"highlighted":""} ${el.animation || ""}`}>{shape}</g>
     {focused && <g data-narration-focus={el.id} className="narration-focus" aria-hidden="true">
       {el.kind === "circle" || el.kind === "graph_node"
@@ -167,11 +236,11 @@ export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: 
   }, [focus, board.revision, scale]);
   const entries = Object.values(board.elements);
   const sim = entries.find(el=>el.simulation);
-  const shapes = entries.filter(el=>el.visible && el.kind !== "connector" && el.kind !== "graph_edge");
+  const shapes = entries.filter(el=>el.visible && !isConnector(el));
   const minX = Math.min(0, ...shapes.map(el=>el.x - 24));
-  const minY = Math.min(0, ...shapes.map(el=>el.y - 24));
+  const minY = Math.min(0, ...shapes.map(el=>el.y - 79));
   const maxX = Math.max(960, ...shapes.map(el=>el.x + el.width + 24));
-  const maxY = Math.max(650, ...shapes.map(el=>el.y + el.height + 24));
+  const maxY = Math.max(650, ...shapes.map(el=>el.y + el.height + 55));
   return <>
     <div className="board-scroll" ref={viewport}>
       {entries.length ? <svg className="scene" viewBox={`${minX} ${minY} ${maxX-minX} ${maxY-minY}`} aria-label="Объекты учебной доски"
@@ -179,10 +248,8 @@ export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: 
         <defs><marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
           <path d="M0 0L7 3.5L0 7Z" fill="#665284"/>
         </marker></defs>
-        {entries.filter(e=>["connector","graph_edge"].includes(e.kind)).map(el => (
-          <ObjectNode key={el.id} el={el} elements={board.elements} focused={el.id === focus}/>
-        ))}
-        {entries.filter(e=>!["connector","graph_edge"].includes(e.kind)).map(el => (
+        {[...entries.filter(e=>e.kind==="group"), ...entries.filter(isConnector),
+          ...entries.filter(e=>e.kind!=="group" && !isConnector(e))].map(el => (
           <ObjectNode key={el.id} el={el} elements={board.elements} focused={el.id === focus}/>
         ))}
       </svg> : <div className="empty-board">

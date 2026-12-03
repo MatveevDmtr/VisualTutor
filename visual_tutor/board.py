@@ -8,6 +8,9 @@ Kind = Literal[
     "equation",
     "rectangle",
     "circle",
+    "diamond",
+    "pill",
+    "parallelogram",
     "arrow",
     "connector",
     "group",
@@ -43,6 +46,7 @@ class Element(BaseModel):
     id: ElementId
     kind: Kind
     label: str = Field(default="", max_length=1000)
+    latex: str = Field(default="", max_length=300)
     x: float = Field(default=120, ge=-2000, le=4000)
     y: float = Field(default=120, ge=-2000, le=4000)
     width: float = Field(default=160, gt=0, le=1600)

@@ -26,6 +26,8 @@ on the board. Give the names of Q, K and V in the student's
 language. When asked to draw or edit a visualization, call the board tool before explaining.
 Update existing IDs for edits and use add to extend the current page. For an independent drawing,
 use board op "new" with its elements in the same call. This saves the previous page.
+Use the latex field for a formula inside a node, on a connector, or beside an annotation. Put a
+short plain-text title in label and omit math delimiters from latex.
 Use x,y as the top-left on a 960 by 650 board. Set adequate sizes. Include concrete labels.
 Plot example: function_plot with simulation sine or quadratic and parameters a,b,c; function_plot with
 values [[x,y], ...] for arbitrary samples. Matrix, tensor, heatmap use numeric rows in values.
@@ -49,12 +51,25 @@ MODES = {
 
 MAX_ROUNDS = 4
 LOG = logging.getLogger(__name__)
-DIAGRAM_PROMPT = """Produce a compact flow diagram answering the student's latest request.
-Use the student's language. Use 4 to 8 nodes with short labels, no Markdown.
+DIAGRAM_PROMPT = r"""Produce a compact flow diagram answering the student's latest request.
+Use the student's language. Use 4 to 10 nodes with short descriptive labels, no Markdown.
 Set page_mode to "new" for an independent diagram or a fresh drawing of the same subject.
 Set page_mode to "continue" if the user asks to extend the current diagram with additional detail.
-Group nodes into columns 0 to 3 from input to output. Put nodes in reading order.
-Use zero-based node indices for directed edges. Connect the nodes to show the actual process."""
+Arrange columns 0 to 4 from input to output, and put nodes in reading order. Put parallel steps
+in the same column. Draw separate edges for a real branch and convergence, e.g. input into Q, K
+and V paths. Include feedback connections when relevant. Use zero-based node indices for edges.
+Give shapes meaning: pill for input or output, rectangle for operation, diamond for a true
+decision, circle for a compact operation or junction, parallelogram for data or a tensor.
+Put math only in latex. Include latex on each node and edge, using an empty string when there is
+no formula. Example node: {"label":"Проекция запросов","column":1,"shape":"parallelogram","latex":"Q=XW_Q"}.
+Example edge: {"source":1,"target":3,"label":"масштабирование","latex":"1/\\sqrt{d_k}"}.
+Formula-heavy diagrams should annotate at least one transformation edge with its mathematical
+operation. For attention, annotate the three projection arrows with W_Q, W_K and W_V.
+Use short branch conditions as edge labels. Keep formulas concise and omit dollar delimiters.
+Supply a notes array with brief clarifications outside nodes, for example
+{"node":2,"text":"Деление удерживает оценки в разумном диапазоне","latex":"1/\\sqrt{d_k}"}.
+Supply a sections array with non-overlapping inclusive column ranges for distinct stages, for example
+{"title":"Получаем проекции","from_column":0,"to_column":1}. Use [] for either array when it has no purpose."""
 
 
 class State(TypedDict, total=False):
@@ -180,7 +195,7 @@ def build_graph(saver):
             {
                 k: v
                 for k, v in obj.model_dump().items()
-                if k in ("id", "kind", "label", "x", "y", "parameters")
+                if k in ("id", "kind", "label", "latex", "x", "y", "parameters") and (k != "latex" or v)
             }
             for obj in ctx.board.elements.values()
         ]

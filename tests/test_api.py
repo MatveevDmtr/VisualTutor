@@ -1,4 +1,7 @@
+import base64
 import json
+import wave
+from io import BytesIO
 
 from fastapi.testclient import TestClient
 
@@ -52,7 +55,7 @@ def test_narration_uses_completed_answer_and_valid_board_targets(tmp_path):
             assert max(i for i, kind in enumerate(kinds) if kind == "delta") < kinds.index("audio")
             audio = [event for event in events if event["type"] == "audio"]
             assert len(audio) == 1
-            assert audio[0]["cues"] == [{"start_ms": 0, "focus": "note"}, {"start_ms": 20, "focus": None}]
+            assert audio[0]["cues"] == [{"start_ms": 450, "focus": "note"}, {"start_ms": 610, "focus": None}]
             assert voice.synthesized == [segment["text"] for segment in model.segments]
             assert model.written_answer in model.narration_input
             assert app.state.store.board(sid).revision == 1
@@ -72,7 +75,7 @@ class StubVoice:
 
     def synthesize(self, text, _name):
         self.synthesized.append(text)
-        return pcm_wav(bytes(640))
+        return pcm_wav(b"\x34\x08" * 320)
 
 
 class StubModel:
@@ -109,7 +112,7 @@ def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_pat
             wav = super().synthesize(text, name)
             return b"broken" if len(self.synthesized) == 3 else wav
 
-    segments = [{"text": f"Следующая фраза номер {i}.", "focus": 0} for i in range(5)]
+    segments = [{"text": f"Следующая фраза номер {i}.", "focus": 0} for i in range(8)]
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         voice = FlakyVoice()
@@ -128,10 +131,21 @@ def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_pat
                 if event["type"] == "done":
                     break
             assert len(clips) == 1
-            assert [cue["start_ms"] for cue in clips[0]["cues"]] == [0, 20, 40, 60, 80]
-            assert clips[0]["duration_ms"] == 100
+            assert [cue["start_ms"] for cue in clips[0]["cues"]] == list(range(450, 1571, 160))
+            assert clips[0]["duration_ms"] == 1990
+            with wave.open(BytesIO(base64.b64decode(clips[0]["wav"]))) as track:
+                assert track.getframerate() == 24000
+                track.setpos(10800)
+                assert track.readframes(1) == b"\x34\x08"
+                track.setpos(24 * 1570)
+                assert track.readframes(1) == b"\x34\x08"
+                track.setpos(0)
+                assert track.readframes(10800) == bytes(21600)
+                track.setpos(track.getnframes() - 9600)
+                assert track.readframes(9600) == bytes(19200)
             assert voice.synthesized[2] == voice.synthesized[3]
-            assert len(voice.synthesized) == 6
+            assert voice.synthesized[-1] == segments[-1]["text"]
+            assert len(voice.synthesized) == 9
 
 
 def test_narration_failure_preserves_text_and_muted_turn_does_not_request_narration(tmp_path):

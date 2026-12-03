@@ -1,6 +1,7 @@
 import pytest
 
 from visual_tutor.board import Board, BoardAction, BoardError
+from visual_tutor.diagram import Diagram
 
 
 def test_revision_and_element_identity():
@@ -44,3 +45,32 @@ def test_board_rejects_exec_and_nonfinite_geometry():
     ):
         with pytest.raises(ValueError):
             BoardAction(op="add", elements=[element])
+
+
+def test_diagram_preserves_branches_and_rich_labels():
+    plan = Diagram.model_validate({
+        "nodes": [
+            {"label": "Вход", "column": 0, "shape": "pill", "latex": "X"},
+            {"label": "Запросы", "column": 1, "shape": "rectangle", "latex": r"Q=XW_Q"},
+            {"label": "Условие", "column": 1, "shape": "diamond", "latex": "p>0"},
+            {"label": "Результат", "column": 2, "shape": "parallelogram", "latex": ""},
+        ],
+        "edges": [
+            {"source": 0, "target": 1, "label": "проекция", "latex": r"W_Q"},
+            {"source": 0, "target": 2, "latex": ""},
+            {"source": 1, "target": 3, "latex": ""},
+            {"source": 2, "target": 3, "latex": ""},
+        ],
+        "sections": [{"title": "Подготовка", "from_column": 0, "to_column": 1}],
+        "notes": [{"node": 3, "text": "Здесь сохраняем результат", "latex": r"y=\hat{y}"}],
+    })
+    board = Board().apply(plan.action(Board()))
+    objects = list(board.elements.values())
+    assert {"pill", "rectangle", "diamond", "parallelogram", "group", "annotation"} <= {
+        obj.kind for obj in objects
+    }
+    start = next(obj for obj in objects if obj.label == "Вход")
+    branches = [obj for obj in objects if obj.source == start.id]
+    assert len(branches) == 2 and branches[0].latex == "W_Q"
+    assert next(obj.latex for obj in objects if obj.kind == "annotation") == r"y=\hat{y}"
+    assert len(next(obj.members for obj in objects if obj.kind == "group")) == 3

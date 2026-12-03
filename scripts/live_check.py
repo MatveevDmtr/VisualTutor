@@ -54,7 +54,7 @@ async def main(base: str, use_voice: bool):
         sid = (await http.post("/api/sessions", json={"title": "Live verification"})).json()["id"]
         try:
             async with connect(
-                base.replace("http", "ws", 1) + f"/api/sessions/{sid}/live", proxy=None, max_size=16 * 1024**2,
+                base.replace("http", "ws", 1) + f"/api/sessions/{sid}/live", proxy=None, max_size=24 * 1024**2,
             ) as ws:
 
                 async def turn(text, mode="chat", voice=None, start=True):

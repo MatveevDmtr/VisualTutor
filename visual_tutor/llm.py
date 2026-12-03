@@ -38,6 +38,7 @@ class LlamaClient:
             payload["tools"] = tools
         if response_schema is not None:
             payload["response_format"] = {"type": "json_object", "schema": response_schema}
+            payload["max_tokens"] = 2400
         chunks = []
         calls: dict[int, dict] = {}
         ended = False

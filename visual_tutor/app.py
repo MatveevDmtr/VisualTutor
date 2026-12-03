@@ -253,7 +253,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             async def play(narration: list[tuple[str, str | None]]):
                 nonlocal first_audio
-                pcm = bytearray()
+                # Leave the output device time to start before the first syllable.
+                pcm = bytearray(2 * NARRATION_RATE * 450 // 1000)
+                pause = bytes(2 * NARRATION_RATE * 140 // 1000)
                 cues = []
                 for phrase, focus in narration:
                     for attempt in range(2):
@@ -268,10 +270,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                     "message": "Не удалось озвучить один из фрагментов. Текст доступен в диалоге.",
                                 })
                         else:
+                            if cues:
+                                pcm.extend(pause)
                             cues.append({"start_ms": round(len(pcm) * 500 / NARRATION_RATE), "focus": focus})
                             pcm.extend(fragment)
                             break
-                if pcm:
+                if cues:
+                    pcm.extend(bytes(2 * NARRATION_RATE * 400 // 1000))
                     first_audio = time.monotonic() - now
                     await send({
                         "type": "audio", "turn": turn_id,
@@ -323,7 +328,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         snapshot = await app.state.graph.aget_state(config)
                         answer = snapshot.values["history"][-1]["content"]
                         try:
-                            async with asyncio.timeout(45):
+                            async with asyncio.timeout(75):
                                 narration = await narrate(ctx.model, text, answer, voice_name, initial_board, ctx.board)
                         except (httpx.HTTPError, TimeoutError, ValueError) as exc:
                             LOG.warning("Local narration failed (%s)", type(exc).__name__)

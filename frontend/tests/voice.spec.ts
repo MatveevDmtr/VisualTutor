@@ -34,8 +34,8 @@ test("start the microphone with Alt+M and play a response with the default voice
 });
 
 test("draw attention and retain the spoken answer when autoplay needs permission", async ({ page, request }) => {
-  test.skip(!process.env.TUTOR_BROWSER_MIC_WAV, "Requires the live speech-enabled deployment");
-  test.setTimeout(150_000);
+  test.skip(!process.env.TUTOR_BROWSER_LIVE && !process.env.TUTOR_BROWSER_MIC_WAV, "Requires the live speech-enabled deployment");
+  test.setTimeout(210_000);
   const created = await request.post("/api/sessions", { data: { title: "Attention playback verification" } });
   expect(created.status()).toBe(201);
   const { id } = await created.json();
@@ -64,7 +64,7 @@ test("draw attention and retain the spoken answer when autoplay needs permission
     await prompt.fill("Нарисуй мне схему механизма внимания");
     await prompt.press("Enter");
     const play = page.getByRole("button", { name: "Воспроизвести звук" });
-    await expect(play).toBeVisible({ timeout: 100_000 });
+    await expect(play).toBeVisible({ timeout: 135_000 });
     await expect(page.getByRole("img", { name: "Объекты учебной доски" })).toBeVisible({ timeout: 20_000 });
     expect(await page.locator("[data-object]").count()).toBeGreaterThan(4);
     const stored = await request.get(`/api/sessions/${id}`);
