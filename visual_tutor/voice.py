@@ -5,10 +5,11 @@ import threading
 import wave
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 import httpx
 
-from .speech_text import LATIN_RUN, normalize, russian_pronunciation
+from .speech_text import normalize, russian_pronunciation
 
 SAMPLE_RATE = 16_000
 NARRATION_RATE = 24_000
@@ -16,6 +17,18 @@ MAX_PCM = 2 * SAMPLE_RATE * 90
 HOTWORDS = "attention self-attention softmax backpropagation PyTorch Qwen LoRA gradient descent flow matching"
 LOG = logging.getLogger(__name__)
 SENTENCE_END = re.compile(r"[.!?…](?=\s)")
+Language = Literal["ru", "en"]
+LANGUAGES: tuple[Language, ...] = ("ru", "en")
+LANGUAGE_NAMES = {"ru": "Russian", "en": "English"}
+
+
+def text_language(text: str, languages: tuple[Language, ...]) -> Language:
+    # Cyrillic in a Russian question often surrounds a longer English technical name.
+    if re.search(r"[А-Яа-яЁё]", text) and "ru" in languages:
+        return "ru"
+    if re.search(r"[A-Za-z]", text) and "en" in languages:
+        return "en"
+    return languages[0]
 
 
 def split_spoken_phrases(text: str) -> tuple[list[str], str]:
@@ -37,11 +50,8 @@ def split_spoken_phrases(text: str) -> tuple[list[str], str]:
     return phrases, text
 
 
-def select_voice(requested: str | None, text: str, available: list[str]) -> str | None:
-    if requested != "auto":
-        return requested if requested in available else None
-    preferred = "ru" if re.search(r"[А-Яа-яЁё]", text) else "en"
-    return preferred if preferred in available else next(iter(available), None)
+def select_voice(requested: str | None, language: Language, available: list[str]) -> str | None:
+    return language if requested and language in available else None
 
 
 def pcm_wav(pcm: bytes) -> bytes:
@@ -88,6 +98,7 @@ class Voice:
         self.device = device
         self.silero_url = silero_url
         self._stt = None
+        self._phonemizer = None
         self._speakers = {}
         self._speech_lock = threading.Lock()
         self._voice_lock = threading.Lock()
@@ -105,7 +116,11 @@ class Voice:
         path = self.voices.get(name)
         return bool(path and path.is_file() and Path(str(path) + ".json").is_file())
 
-    def transcribe(self, pcm: bytes, language: str | None = None) -> str:
+    def transcribe(self, pcm: bytes, language: Language | None = None) -> str:
+        text, _ = self.recognize(pcm, (language,) if language else LANGUAGES)
+        return text
+
+    def recognize(self, pcm: bytes, languages: tuple[Language, ...]) -> tuple[str, Language]:
         if not pcm or len(pcm) % 2 or len(pcm) > MAX_PCM:
             raise ValueError("PCM must be 16-bit mono, 16 kHz, up to 90 seconds")
         if not self.describe()["input"]:
@@ -123,6 +138,11 @@ class Voice:
                     compute_type="int8" if self.device == "cpu" else "float16",
                     local_files_only=True,
                 )
+            language = languages[0]
+            if len(languages) > 1:
+                _, _, scores = self._stt.detect_language(audio=samples, vad_filter=True)
+                probabilities = dict(scores)
+                language = max(languages, key=lambda candidate: probabilities.get(candidate, 0.0))
             segments, _ = self._stt.transcribe(
                 samples,
                 beam_size=3,
@@ -130,43 +150,42 @@ class Voice:
                 language=language,
                 hotwords=HOTWORDS,
                 condition_on_previous_text=False,
+                # Per-segment detection would bypass the selected language list.
+                multilingual=False,
             )
-            return " ".join(segment.text.strip() for segment in segments).strip()
+            return " ".join(segment.text.strip() for segment in segments).strip(), language
 
     def synthesize(self, text: str, name: str) -> bytes:
         available = self.describe()["voices"]
         if name not in available:
             raise ValueError("Selected local voice is unavailable.")
-        text = normalize(text, name, preserve_english=name == "ru")
+        text = russian_pronunciation(text, self._english_phonemes) if name == "ru" else normalize(text, name)
         if not text:
             return b""
-        if name != "ru" or not LATIN_RUN.search(text):
-            return self._synthesize_text(text, name)
+        return self._synthesize_text(text, name)
 
-        parts = []
-        cursor = 0
-        for match in LATIN_RUN.finditer(text):
-            if preceding := text[cursor:match.start()].strip():
-                parts.append((preceding, "ru"))
-            parts.append((match[0], "en"))
-            cursor = match.end()
-        if ending := text[cursor:].strip():
-            parts.append((ending, "ru"))
+    @staticmethod
+    def _espeak_data() -> Path:
+        from piper.phonemize_espeak import ESPEAK_DATA_DIR
 
-        pcm = bytearray()
-        for part, language in parts:
-            if not any(character.isalnum() for character in part):
-                continue
-            if language == "en":
-                if "en" in available:
-                    try:
-                        pcm.extend(narration_pcm(self._synthesize_text(normalize(part, "en"), "en")))
-                        continue
-                    except (ValueError, RuntimeError, ImportError, OSError, wave.Error, EOFError) as exc:
-                        LOG.warning("English voice insert failed (%s)", type(exc).__name__)
-                part = russian_pronunciation(part)
-            pcm.extend(narration_pcm(self._synthesize_text(part, "ru")))
-        return encode_wav(pcm, NARRATION_RATE)
+        if os.name != "nt":
+            return ESPEAK_DATA_DIR
+        # The Windows native bridge cannot use a Unicode absolute profile path.
+        try:
+            data = Path(os.path.relpath(ESPEAK_DATA_DIR))
+        except ValueError:
+            data = ESPEAK_DATA_DIR
+        if not str(data).isascii() or not (data / "phontab").is_file():
+            raise RuntimeError("Place the Piper environment under an ASCII path relative to the app")
+        return data
+
+    def _english_phonemes(self, word: str) -> str:
+        from piper.phonemize_espeak import EspeakPhonemizer
+
+        with self._voice_lock:
+            if self._phonemizer is None:
+                self._phonemizer = EspeakPhonemizer(self._espeak_data())
+            return " ".join("".join(line) for line in self._phonemizer.phonemize("en-us", word))
 
     def _synthesize_text(self, text: str, name: str) -> bytes:
         if name == "ru" and self.silero_url:
@@ -186,20 +205,7 @@ class Voice:
         with self._voice_lock:
             if name not in self._speakers:
                 from piper import PiperVoice
-                from piper.phonemize_espeak import ESPEAK_DATA_DIR
-
-                espeak_data = ESPEAK_DATA_DIR
-                if os.name == "nt":
-                    # The Windows native bridge cannot use a Unicode absolute profile path.
-                    try:
-                        espeak_data = Path(os.path.relpath(ESPEAK_DATA_DIR))
-                    except ValueError:
-                        pass  # The Python environment is on a different drive.
-                    if not str(espeak_data).isascii() or not (espeak_data / "phontab").is_file():
-                        raise RuntimeError(
-                            "Place the Piper environment under an ASCII path relative to the app"
-                        )
-                self._speakers[name] = PiperVoice.load(self.voices[name], espeak_data_dir=espeak_data)
+                self._speakers[name] = PiperVoice.load(self.voices[name], espeak_data_dir=self._espeak_data())
             output = BytesIO()
             with wave.open(output, "wb") as wav:
                 self._speakers[name].synthesize_wav(text, wav)

@@ -174,6 +174,18 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
     shape=<foreignObject width={el.width} height={el.height}>
       <div className="board-equation"><Formula latex={el.latex || el.label}/></div>
     </foreignObject>;
+  } else if (el.kind === "lesson_title" || el.kind === "lesson_point") {
+    shape=<foreignObject width={el.width} height={el.height}>
+      {el.kind === "lesson_title"
+        ? <div className="lesson-board-title">{el.label}</div>
+        : <div className="lesson-board-point">
+            <span className="lesson-point-number">{el.number ?? "•"}</span>
+            <div className="lesson-point-content">
+              {el.label && <div>{el.label}</div>}
+              {el.latex && <Formula latex={el.latex}/>}
+            </div>
+          </div>}
+    </foreignObject>;
   } else if (el.kind === "group") {
     shape=<>
       <rect width={el.width} height={el.height} rx={17} {...opts}/>
@@ -250,10 +262,13 @@ export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: 
   const minY = Math.min(0, ...shapes.map(el=>el.y - 79));
   const maxX = Math.max(960, ...shapes.map(el=>el.x + el.width + 24));
   const maxY = Math.max(650, ...shapes.map(el=>el.y + el.height + 55));
+  const width = maxX - minX;
+  const lessonScale = shapes.some(el => el.kind === "lesson_point") ? .72 : 0;
+  const minWidth = `max(${scale}%, ${width * lessonScale * scale / 100}px)`;
   return <>
     <div className="board-scroll" ref={viewport}>
-      {entries.length ? <svg className="scene" viewBox={`${minX} ${minY} ${maxX-minX} ${maxY-minY}`} aria-label="Объекты учебной доски"
-        style={{width:`${scale}%`, minWidth:`${scale}%`}}>
+      {entries.length ? <svg className="scene" viewBox={`${minX} ${minY} ${width} ${maxY-minY}`} aria-label="Объекты учебной доски"
+        style={{width:`${scale}%`, minWidth}}>
         <defs><marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
           <path d="M0 0L7 3.5L0 7Z" fill="#665284"/>
         </marker></defs>

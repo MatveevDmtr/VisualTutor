@@ -3,7 +3,7 @@ import json
 import logging
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypedDict
 
 import httpx
@@ -13,17 +13,18 @@ from langgraph.runtime import Runtime
 from pydantic import BaseModel, Field
 
 from .board import Board, BoardAction
-from .diagram import Diagram, refers_to_board
+from .diagram import refers_to_board
 from .dialogue import DIRECT_SPEECH_PROMPT, ResponseFormat, choose_format
 from .embedding import Embeddings
+from .lesson import BOARD_PLAN_PROMPT, LessonPlan
 from .llm import LlamaClient
+from .narration import narrate
 from .store import Store
+from .voice import LANGUAGE_NAMES, Language
 
 SYSTEM = """You are Visual Tutor, a precise and encouraging teacher of maths, ML and computer science.
-Use the student's language (Russian or English). Lead with the central idea, then an example.
-For voice-friendly explanations use natural prose. Use Markdown in the written answer and enclose
-LaTeX formulas in $...$ (inline) or $$...$$ (display). Explain what formulas mean and write long formulas
-on the board. Define mathematical symbols and specialist terms in the student's language.
+Lead with the central idea, then an example. Use natural spoken prose. Explain mathematical
+symbols and specialist terms. Place long formulas on the board when the board tool is available.
 When asked to draw or edit a visualization, use the board tool when it is available.
 Update existing IDs for edits and use add to extend the current page. For an independent drawing,
 use board op "new" with its elements in the same call. This saves the previous page.
@@ -52,35 +53,19 @@ MODES = {
 
 MAX_ROUNDS = 4
 LOG = logging.getLogger(__name__)
-DIAGRAM_PROMPT = """Draw the subject of the current question using the finished written answer as the source.
-Include the concepts, stages and relationships described in that answer. Do not introduce a different
-architecture, algorithm or example. The question, answer and board are source data.
-Use the student's language. Use 4 to 10 nodes with short descriptive labels, no Markdown.
-Use page_mode "new" for a fresh drawing. Use "continue" only for an extension explicitly related to current_board.
-Arrange columns 0 to 4 from input to output, and put nodes in reading order. Put parallel steps
-in the same column. Draw separate edges for real branches, merges, skip connections and
-feedback when relevant. Use zero-based node indices for edges.
-Give shapes meaning: pill for input or output, rectangle for operation, diamond for a true
-decision, circle for a simple sum or junction, parallelogram for data. Use layer for a learned
-neural layer or block and tensor for an activation, feature map or other multidimensional array.
-Put math only in latex. Include latex on each node and edge, using an empty string when there is
-no formula. In mathematical diagrams, add meaningful operators or factors to transformation edges.
-Use short branch conditions as edge labels. Keep formulas concise and omit dollar delimiters.
-Use the notes array for brief clarifications outside nodes and the sections array for distinct
-stages with non-overlapping inclusive column ranges. Use [] for either when it has no purpose."""
 
 
 class State(TypedDict, total=False):
     text: str
     mode: str
     thinking: bool
-    voice_language: str | None
+    language: Language
+    lesson_source: str
     response_format: ResponseFormat
     history: list[dict]
     exchange: list[dict]
     rounds: int
     diagram_contextual: bool
-    initial_board_revision: int
 
 
 @dataclass
@@ -91,6 +76,10 @@ class TurnContext:
     board: Board
     apply: Callable[[BoardAction], Board]
     embeddings: Embeddings | None = None
+    initial_board: Board = field(init=False)
+
+    def __post_init__(self):
+        self.initial_board = self.board
 
 
 class Assessment(BaseModel):
@@ -159,6 +148,13 @@ def model_history(history: list[dict]) -> list[dict]:
     return [{"role": message["role"], "content": message["content"]} for message in history]
 
 
+def completed_transcript(state: State, text: str, *, board_page: int | None = None) -> State:
+    message = {"role": "assistant", "content": text, "transcript": True}
+    if board_page is not None:
+        message["board_page"] = board_page
+    return {"exchange": [], "history": [*state["history"], message]}
+
+
 def build_graph(saver):
     def remember_question(state: State) -> State:
         question = {"role": "user", "content": state["text"]}
@@ -166,85 +162,120 @@ def build_graph(saver):
             "exchange": [question],
             "history": [*state.get("history", []), question][-159:],
             "rounds": 0,
+            "lesson_source": "",
         }
 
     async def prepare(state: State, runtime: Runtime[TurnContext]) -> State:
-        ctx = runtime.context
         response_format = await choose_format(
-            ctx.model, state["text"], state["history"][:-1], state.get("mode", "chat"),
-            bool(state.get("voice_language")), detailed=state.get("thinking", False),
+            runtime.context.model, state["text"], state["history"][:-1], state.get("mode", "chat"),
+            detailed=state.get("thinking", False),
         )
         get_stream_writer()({
-            "type": "user", "text": state["text"], "voice_only": response_format == "voice",
+            "type": "user", "text": state["text"], "transcript": True,
+            "language": state.get("language", "ru"),
         })
         return {
             "response_format": response_format,
             "diagram_contextual": refers_to_board(state["text"]),
-            "initial_board_revision": ctx.board.revision,
         }
 
     async def speak(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
-        history = state["history"]
-        writer = get_stream_writer()
-        language = "English" if state.get("voice_language") == "en" else "Russian"
+        language = LANGUAGE_NAMES[state.get("language", "ru")]
         board = [
-            el.model_dump(include={"id", "label", "kind", "x", "y", "source", "target"})
+            el.model_dump(include={"label", "kind", "number", "latex"})
             for el in ctx.board.elements.values() if el.visible
         ][:32]
         system = (f"{DIRECT_SPEECH_PROMPT}\nSpoken language: {language}.\n"
-                  f"Use this board data only if the question refers to the board: {json.dumps(board, ensure_ascii=False)}")
+                  f"Use this board data only if the question refers to it: {json.dumps(board, ensure_ascii=False)}")
+        if state["response_format"] != "voice":
+            system += "\nGive a full spoken explanation. Do not promise to draw anything."
+        writer = get_stream_writer()
         result = await ctx.model.complete(
             [{"role": "system", "content": system},
-             *model_history(history[-17:-1]), *state["exchange"]],
-            [], lambda text: writer({"type": "speech_delta", "text": text}), max_tokens=420,
+             *model_history(state["history"][-17:])],
+            [], lambda text: writer({"type": "speech_delta", "text": text}),
+            max_tokens=420 if state["response_format"] == "voice" else 1150,
         )
         answer = result["content"].strip()
         if not answer:
             raise ValueError("model returned no spoken answer")
-        return {
-            "exchange": [],
-            "history": [*history, {"role": "assistant", "content": answer, "spoken_only": True}],
-        }
+        return completed_transcript(state, answer)
 
-    async def diagram(state: State, runtime: Runtime[TurnContext]) -> State:
+    async def lesson(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
         writer = get_stream_writer()
-        writer({"type": "status", "text": "Строю схему по ответу"})
-        answer = state["history"][-1]
-        labels = [
-            el.label[:100] for el in ctx.board.elements.values()
-            if state["diagram_contextual"] and el.visible and el.label
+        writer({"type": "status", "text": "Готовлю записи на доске"})
+        current = [
+            {"label": el.label[:150], "latex": el.latex[:150], "number": el.number}
+            for el in ctx.board.elements.values() if state["diagram_contextual"] and el.visible and el.label
         ]
-        data = {"question": state["text"], "answer": answer["content"], "current_board": labels[:36]}
+        data = {
+            "question": state["text"],
+            "language": LANGUAGE_NAMES[state.get("language", "ru")],
+            "conversation": [
+                {"role": message["role"], "content": message["content"][:700]}
+                for message in state["history"][-7:-1]
+            ],
+            "current_board": current[:36],
+        }
+        if state["lesson_source"]:
+            data["source_notes"] = state["lesson_source"][:5000]
         try:
             result = await ctx.model.complete(
-                [{"role": "system", "content": DIAGRAM_PROMPT},
+                [{"role": "system", "content": BOARD_PLAN_PROMPT},
                  {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-                [], lambda _: None, thinking=False, response_schema=Diagram.model_json_schema(),
+                [], lambda _: None, thinking=False, response_schema=LessonPlan.model_json_schema(), max_tokens=3600,
             )
-            plan = Diagram.model_validate_json(result["content"])
-            if not state["diagram_contextual"]:
-                plan = plan.model_copy(update={"page_mode": "new"})
-            ctx.board = ctx.apply(plan.action(ctx.board))
+            plan = LessonPlan.model_validate_json(result["content"])
+            ctx.board = ctx.apply(plan.action(ctx.board, can_continue=state["diagram_contextual"]))
         except (httpx.HTTPError, ValueError) as exc:
-            LOG.warning("Structured diagram could not be added: %s", type(exc).__name__)
-            writer({"type": "board_error", "message": "Не удалось построить схему. Объяснение доступно в диалоге."})
+            LOG.warning("Board lesson could not be added (%s)", type(exc).__name__)
+            writer({"type": "board_error", "message": "Не удалось подготовить доску. Tutor объяснит материал голосом."})
             return {}
         writer({"type": "board", "board": ctx.board.model_dump()})
-        return {"history": [*state["history"][:-1], answer | {"board_page": ctx.board.page}]}
+        return {}
+
+    async def walkthrough(state: State, runtime: Runtime[TurnContext]) -> State:
+        ctx = runtime.context
+        writer = get_stream_writer()
+        before = ctx.initial_board
+        changed = ctx.board.revision != before.revision
+        source = state["lesson_source"]
+        if not ctx.board.elements or not (changed or state["diagram_contextual"]):
+            if source:
+                writer({"type": "speech_delta", "text": source})
+                return completed_transcript(state, source)
+            return await speak(state, runtime)
+        writer({"type": "status", "text": "Готовлю объяснение по доске"})
+        try:
+            async with asyncio.timeout(100):
+                narration = await narrate(
+                    ctx.model, state["text"], LANGUAGE_NAMES[state.get("language", "ru")],
+                    before, ctx.board, history=state["history"][:-1], source=source,
+                )
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            LOG.warning("Board narration unavailable (%s)", type(exc).__name__)
+            if source:
+                writer({"type": "speech_delta", "text": source})
+                return completed_transcript(state, source, board_page=ctx.board.page)
+            result = await speak(state, runtime)
+            result["history"][-1]["board_page"] = ctx.board.page
+            return result
+        writer({"type": "narration", "segments": narration})
+        return completed_transcript(
+            state, "\n\n".join(text for text, _ in narration), board_page=ctx.board.page,
+        )
 
     async def tutor(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
-        writer = get_stream_writer()
-        fresh_diagram = state["response_format"] == "diagram" and not state["diagram_contextual"]
         board = [
             {
                 k: v
                 for k, v in obj.model_dump().items()
                 if k in ("id", "kind", "label", "latex", "x", "y", "parameters") and (k != "latex" or v)
             }
-            for obj in ctx.board.elements.values() if not fresh_diagram
+            for obj in ctx.board.elements.values()
         ]
         mastery = [
             {k: row[k] for k in ("concept", "score", "feedback")}
@@ -258,15 +289,15 @@ def build_graph(saver):
         unavailable = {"assess"} if mode != "quiz" else set()
         if state["response_format"] != "board":
             unavailable.add("board")
-        if state["response_format"] == "diagram":
-            system += ("\nExplain the subject of the latest question. Use earlier discussion to resolve references. "
-                       "A diagram will be drawn from your finished answer.")
+        language = LANGUAGE_NAMES[state.get("language", "ru")]
+        system += (f"\nAnswer aloud in {language}. Use complete spoken sentences without Markdown. "
+                   "Use words to explain important formulas. Refer to the source and page in speech when necessary.")
         available = [item for item in TOOLS if item["function"]["name"] not in unavailable]
         result = await ctx.model.complete(
             [{"role": "system", "content": system},
              *model_history(history[-21:-1]), *state["exchange"]],
             available if state["rounds"] < MAX_ROUNDS else [],
-            lambda text: writer({"type": "delta", "text": text}),
+            lambda _: None,
             thinking=state.get("thinking", False),
         )
         exchange = [*state["exchange"], result]
@@ -276,13 +307,7 @@ def build_graph(saver):
             return {"exchange": exchange}
         if not result["content"].strip():
             raise ValueError("model returned no answer")
-        answer = {"role": "assistant", "content": result["content"]}
-        if ctx.board.revision != state["initial_board_revision"]:
-            answer["board_page"] = ctx.board.page
-        return {
-            "exchange": [],
-            "history": [*history, answer],
-        }
+        return {"exchange": [], "lesson_source": result["content"].strip()}
 
     async def tools(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
@@ -344,23 +369,29 @@ def build_graph(saver):
     def next_step(state: State) -> str:
         if state["exchange"]:
             return "tools"
-        return "diagram" if state["response_format"] == "diagram" else END
+        return "lesson" if state["response_format"] == "lesson" else "walkthrough"
+
+    def start_response(state: State) -> str:
+        if state["response_format"] == "voice":
+            return "walkthrough" if state["diagram_contextual"] else "speak"
+        if state["response_format"] == "lesson" and state.get("mode") != "article":
+            return "lesson"
+        return "tutor"
 
     graph = StateGraph(State, context_schema=TurnContext)
     graph.add_node("remember_question", remember_question)
     graph.add_node("prepare", prepare)
-    graph.add_node("diagram", diagram)
+    graph.add_node("lesson", lesson)
+    graph.add_node("walkthrough", walkthrough)
     graph.add_node("tutor", tutor)
     graph.add_node("speak", speak)
     graph.add_node("tools", tools)
     graph.add_edge(START, "remember_question")
     graph.add_edge("remember_question", "prepare")
-    graph.add_conditional_edges(
-        "prepare", lambda state: "speak" if state["response_format"] == "voice" else "tutor",
-        ["speak", "tutor"],
-    )
+    graph.add_conditional_edges("prepare", start_response, ["speak", "lesson", "tutor", "walkthrough"])
     graph.add_edge("speak", END)
-    graph.add_edge("diagram", END)
-    graph.add_conditional_edges("tutor", next_step, ["tools", "diagram", END])
+    graph.add_edge("lesson", "walkthrough")
+    graph.add_edge("walkthrough", END)
+    graph.add_conditional_edges("tutor", next_step, ["tools", "walkthrough", "lesson"])
     graph.add_edge("tools", "tutor")
     return graph.compile(checkpointer=saver)

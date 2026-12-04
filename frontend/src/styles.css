@@ -96,6 +96,11 @@ small { color: var(--quiet); }
 .board-label { font-size:18px; }
 .board-label.annotation { align-items:flex-start; justify-content:center; flex-direction:column; gap:2px; background:#fffdf5; border:1px solid #e5d9bc; border-left:3px solid #b68a45; border-radius:7px; padding:4px 8px; font-size:12px; line-height:1.25; }
 .board-label.annotation .board-formula { font-size:13px; }
+.lesson-board-title { height:100%; display:flex; align-items:center; padding:0 4px; font-size:28px; font-weight:720; line-height:1.1; color:#34244b; }
+.lesson-board-point { height:100%; display:flex; align-items:flex-start; gap:14px; padding:15px 18px; background:#fffdf7; border:1px solid #d8ccbf; border-radius:11px; }
+.lesson-point-number { flex:none; display:grid; place-items:center; min-width:27px; height:27px; padding:0 4px; border-radius:7px; background:#eee7f8; color:#553683; font-size:16px; font-weight:720; }
+.lesson-point-content { min-width:0; font-size:17px; line-height:1.3; font-weight:610; overflow-wrap:anywhere; }
+.lesson-point-content .board-formula { margin-top:5px; font-size:19px; }
 .board-group-label { font-size:14px; font-weight:720; color:#5a4975; line-height:26px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .edge-caption { display:flex; flex-direction:column; align-items:center; justify-content:center; width:max-content; max-width:100%; height:100%; margin:auto; padding:1px 4px; border-radius:5px; background:#fffcf6f5; color:#514767; font-size:11px; text-align:center; line-height:1.3; overflow:hidden; }
 .edge-caption .board-formula { font-size:13px; }
@@ -139,7 +144,7 @@ input[type=range], input[type=checkbox] { accent-color:var(--purple); }
 .message.user { margin-left:18px; background:#f0ebf9; }
 .message.assistant { margin-right:12px; background:#fffcf5; }
 .message > span { font-size:10px; font-weight:700; color:#6e549a; }
-.message.user > p { font-size:13px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
+.message.user > p,.message > .transcript { font-size:13px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 .answer { font-size:13px; line-height:1.65; overflow-wrap:anywhere; }
 .answer > * { margin:8px 0; }
 .answer > :last-child { margin-bottom:0; }
@@ -176,6 +181,9 @@ textarea { resize:vertical; width:100%; max-height:150px; min-height:64px; borde
 .voice-settings { font-size:11px; color:var(--quiet); margin-top:8px; }
 .voice-settings summary { cursor:pointer; padding:4px 0; }
 .voice-settings label { display:flex; align-items:center; justify-content:space-between; gap:6px; margin:5px 0; }
+.conversation-languages { display:flex; flex-wrap:wrap; gap:3px 14px; margin:4px 0 7px; padding:1px 8px; border:1px solid var(--border); border-radius:6px; }
+.conversation-languages legend { padding:0 4px; }
+.conversation-languages label { justify-content:flex-start; }
 .tutor-footer { justify-content:flex-start; gap:6px; font-family:monospace; min-height:28px; padding-block:7px; }
 .notice { display:flex; align-items:center; justify-content:space-between; background:#fff5df; color:#684813; margin:8px 12px 0; border-radius:7px; padding:5px 9px; font-size:12px; }
 .notice button { font-size:18px; }

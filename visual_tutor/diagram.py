@@ -39,7 +39,11 @@ _BOARD_REFERENCE = re.compile(
     r"(?:эт\w*|той же|текущ\w*|предыдущ\w*)\s+(?:схем\w*|диаграмм\w*|доск\w*)|"
     r"(?:схем\w*|диаграмм\w*|доск\w*).{0,30}(?:текущей|предыдущей)(?=[.!?]*\s*$)|"
     r"(?:continue|extend|refine)\s+(?:this|the|our)\s+(?:diagram|board)|"
-    r"(?:this|current|same|previous)\s+(?:diagram|board))\b",
+    r"(?:this|current|same|previous)\s+(?:diagram|board|block|arrow)|"
+    r"(?:эт\w*|выделенн\w*)\s+(?:блок\w*|стрелк\w*)|"
+    r"(?:пункт\w*|point)\s+(?:номер\s+)?\d+|"
+    r"(?:перв\w*|втор\w*|трет\w*|четв[её]рт\w*|пят\w*|шест\w*)\s+пункт\w*|"
+    r"(?:first|second|third|fourth|fifth|sixth)\s+point)\b",
     re.IGNORECASE,
 )
 

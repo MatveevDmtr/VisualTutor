@@ -27,6 +27,8 @@ Kind = Literal[
     "image",
     "legend",
     "annotation",
+    "lesson_title",
+    "lesson_point",
 ]
 SimulationKind = Literal["sine", "quadratic", "gradient_descent", "pendulum"]
 
@@ -46,6 +48,7 @@ class Element(BaseModel):
     id: ElementId
     kind: Kind
     label: str = Field(default="", max_length=1000)
+    number: int | None = Field(default=None, ge=1, le=256)
     latex: str = Field(default="", max_length=300)
     x: float = Field(default=120, ge=-2000, le=4000)
     y: float = Field(default=120, ge=-2000, le=4000)

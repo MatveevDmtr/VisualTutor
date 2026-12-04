@@ -18,6 +18,15 @@ const NEW_BOARD: Board = { revision: 0, page: 1, elements: {} };
 const INITIAL_PENDING = "Подключение…";
 const SILENT_WAV = "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==";
 const VOICE_PREFERENCE = "visual-tutor-voice";
+const LANGUAGE_PREFERENCE = "visual-tutor-languages";
+const LANGUAGES = [["ru", "Русский"], ["en", "English"]] as const;
+type Language = typeof LANGUAGES[number][0];
+
+function savedLanguages(): Language[] {
+  const codes = localStorage.getItem(LANGUAGE_PREFERENCE)?.split(",");
+  const valid = LANGUAGES.map(([code]) => code).filter(code => codes?.includes(code));
+  return valid.length ? valid : ["ru", "en"];
+}
 
 function Logo() {
   return <svg viewBox="0 0 26 26" fill="none" aria-hidden="true">
@@ -42,7 +51,8 @@ function App() {
   const [input, setInput] = useState("");
   const [zoom, setZoom] = useState(100);
   const [thinking, setThinking] = useState(false);
-  const [voice, setVoice] = useState(() => localStorage.getItem(VOICE_PREFERENCE) ?? "auto");
+  const [voice, setVoice] = useState(() => localStorage.getItem(VOICE_PREFERENCE) === "" ? "" : "auto");
+  const [languages, setLanguages] = useState(savedLanguages);
   const [speed, setSpeed] = useState(1);
   const [volume, setVolume] = useState(.8);
   const [recording, setRecording] = useState(false);
@@ -260,7 +270,7 @@ function App() {
         if (e.type === "user" && e.text) {
           setMessages(old => {
             const updated: Message[] = [...old, {role:"user", content:e.text!}];
-            if (!e.voice_only) updated.push({role:"assistant", content:""});
+            if (!e.voice_only) updated.push({role:"assistant", content:"", transcript:e.transcript});
             return updated;
           });
           if (e.voice_only) setStatus("Готовлю голосовой ответ");
@@ -268,8 +278,9 @@ function App() {
         if (e.type === "delta" && e.text) {
           setStatus("Преподаватель отвечает");
           setMessages(old=>{
-            if (old.at(-1)?.role !== "assistant") return old;
-            return [...old.slice(0,-1), {role:"assistant",content:old.at(-1)!.content+e.text}];
+            const reply = old.at(-1);
+            if (reply?.role !== "assistant") return old;
+            return [...old.slice(0,-1), {...reply, content:reply.content+e.text}];
           });
         }
         if (e.type === "board" && e.board) {
@@ -321,7 +332,7 @@ function App() {
     if (busy || audio.current) stop();
     enableAudio();
     const request_id = crypto.randomUUID();
-    if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking})) {
+    if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking, languages})) {
       setNotice("Соединение устанавливается. Повторите отправку."); return;
     }
     activeTurn.current = request_id;
@@ -339,12 +350,21 @@ function App() {
     if (!record.current) return;
     disconnectMic();
     const request_id = crypto.randomUUID();
-    if (signal({type:"audio_end", request_id, mode, voice:voice||null, thinking, language:null})) {
+    if (signal({type:"audio_end", request_id, mode, voice:voice||null, thinking, languages})) {
       activeTurn.current = request_id;
       boardNavigation.current++;
       setArchive(null);
       setBusy(true);
     }
+  }
+
+  function toggleLanguage(language: Language) {
+    const next = languages.includes(language)
+      ? languages.filter(item => item !== language)
+      : [...languages, language];
+    if (!next.length) return;
+    localStorage.setItem(LANGUAGE_PREFERENCE, next.join(","));
+    setLanguages(next);
   }
 
   function toggleRecording() {
@@ -576,9 +596,11 @@ function App() {
             <div className="conversation" aria-label="История диалога">
               {messages.length ? messages.map((msg,i)=>
                 <div className={`message ${msg.role}`} key={i}>
-                  <span>{msg.role==="user"?"Вы":"Visual Tutor"}</span>
+                  <span>{msg.role==="user" ? "Вы" : msg.transcript ? "Транскрипт Tutor" : "Visual Tutor"}</span>
                   {msg.role === "assistant"
-                    ? <><Answer text={msg.content || (busy ? "…" : "")}/>
+                    ? <>{msg.transcript
+                      ? <p className="transcript">{msg.content || (busy ? "…" : "")}</p>
+                      : <Answer text={msg.content || (busy ? "…" : "")}/>}
                       {msg.board_page && <button className="answer-board" disabled={busy||playing||recording}
                         onClick={()=>void showBoardPage(msg.board_page!)}>Доска {msg.board_page}</button>}
                     </>
@@ -612,12 +634,19 @@ function App() {
                 <button className="send" type="submit" disabled={!input.trim()||recording||micPending||!sid} aria-label="Отправить сообщение">↑</button>
               </div>
               <details className="voice-settings">
-                <summary>Настройки звука</summary>
-                <label>Голос <select value={voice} onChange={e=>{
-                  setVoice(e.target.value); localStorage.setItem(VOICE_PREFERENCE, e.target.value);
-                }}><option value="auto">Автоматически</option><option value="">Без озвучивания</option>
-                  {(health?.voices ?? []).map(item=><option value={item} key={item}>{item==="ru"?"Русский":"English"}</option>)}
-                </select></label>
+                <summary>Языки и звук</summary>
+                <fieldset className="conversation-languages" disabled={recording || micPending}>
+                  <legend>Языки общения</legend>
+                  {LANGUAGES.map(([code, label]) => <label key={code}>
+                    <input type="checkbox" checked={languages.includes(code)}
+                      disabled={languages.length === 1 && languages.includes(code)}
+                      onChange={() => toggleLanguage(code)}/> {label}
+                  </label>)}
+                </fieldset>
+                <label><input type="checkbox" checked={!!voice} onChange={e=>{
+                  const next = e.target.checked ? "auto" : "";
+                  setVoice(next); localStorage.setItem(VOICE_PREFERENCE, next);
+                }}/> Озвучивать ответы</label>
                 <label>Скорость <input type="range" min=".65" max="1.6" step=".05" value={speed} onChange={e=>setSpeed(+e.target.value)}/></label>
                 <label>Громкость <input type="range" min="0" max="1" step=".05" value={volume} onChange={e=>setVolume(+e.target.value)}/></label>
                 <label><input type="checkbox" checked={autoStop} onChange={e=>setAutoStop(e.target.checked)}/> Завершать запись после паузы</label>

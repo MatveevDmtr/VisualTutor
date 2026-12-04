@@ -36,13 +36,63 @@ def test_session_document_and_origin(tmp_path):
         assert client.get(f"/api/sessions/{sid}").status_code == 404
 
 
-def test_narration_uses_completed_answer_and_valid_board_targets(tmp_path):
+def test_board_first_lesson_transcribes_the_exact_spoken_segments(tmp_path):
+    phrases = ["В первом пункте видно, что скалярное произведение даёт оценку.", "Смотрим на блок нормировки."]
+
+    class LessonModel:
+        async def complete(self, messages, tools, on_text, *, response_schema=None, **kwargs):
+            fields = (response_schema or {}).get("properties", {})
+            if "points" in fields:
+                return {"content": json.dumps({
+                    "title": "Оценки внимания", "page_mode": "new",
+                    "points": [{"text": "Сравниваем запрос и ключ", "latex": "QK^T"}],
+                    "diagram": {"nodes": [
+                        {"label": "Оценки", "column": 0, "latex": "S"},
+                        {"label": "Нормировка", "column": 1, "latex": ""},
+                    ], "edges": [{"source": 0, "target": 1, "latex": ""}], "notes": [], "sections": []},
+                })}
+            if "segments" not in fields:
+                raise ValueError("A board lesson must not generate a separate prose answer")
+            data = json.loads(messages[-1]["content"])
+            point = next(item for item in data["board"] if item.get("number") == 1)
+            block = next(item for item in data["board"] if item["label"] == "Нормировка")
+            assert block.get("number") is None
+            return {"content": json.dumps({"segments": [
+                {"text": phrases[0], "focus": point["ref"]},
+                {"text": phrases[1], "focus": block["ref"]},
+            ]})}
+
+    app = create_app(Settings(data_dir=tmp_path))
+    with TestClient(app) as client:
+        app.state.model = LessonModel()
+        app.state.voice = StubVoice()
+        sid = client.post("/api/sessions", json={"title": "Board first"}).json()["id"]
+        path = f"/api/sessions/{sid}"
+        with client.websocket_connect(path + "/live") as ws:
+            ws.send_json({"type": "turn", "text": "Нарисуй схему внимания", "voice": "auto", "languages": ["ru"]})
+            events = []
+            while (event := ws.receive_json())["type"] != "done":
+                assert event["type"] not in {"error", "board_error", "voice_error"}, event
+                events.append(event)
+        assert next(event for event in events if event["type"] == "user")["transcript"] is True
+        kinds = [event["type"] for event in events]
+        assert kinds.index("board") < kinds.index("delta") < kinds.index("audio")
+        assert "".join(event["text"] for event in events if event["type"] == "delta") == "\n\n".join(phrases)
+        audio = next(event for event in events if event["type"] == "audio")
+        snapshot = client.get(path).json()
+        board = snapshot["board"]["elements"]
+        assert [board[cue["focus"]]["label"] for cue in audio["cues"]] == ["Сравниваем запрос и ключ", "Нормировка"]
+        assert snapshot["messages"][-1]["content"] == "\n\n".join(phrases)
+        assert app.state.voice.synthesized == phrases
+
+
+def test_native_board_narration_uses_tool_result_and_valid_targets(tmp_path):
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         voice = StubVoice()
         model = StubModel([
-            {"text": "Запрос похож на вопрос к библиотекарю.", "focus": 0},
-            {"text": "Вес показывает пользу найденного материала.", "focus": 999},
+            {"text": "Запрос похож на вопрос к библиотекарю.", "focus": "A"},
+            {"text": "Вес показывает пользу найденного материала.", "focus": "unknown"},
         ], draw=True)
         app.state.model = model
         app.state.voice = voice
@@ -60,13 +110,13 @@ def test_narration_uses_completed_answer_and_valid_board_targets(tmp_path):
             assert len(audio) == 1
             assert audio[0]["cues"] == [{"start_ms": 450, "focus": "note"}, {"start_ms": 610, "focus": None}]
             assert voice.synthesized == [segment["text"] for segment in model.segments]
-            assert model.written_answer in model.narration_input
+            assert model.narration_input["notes"] == model.spoken_answer
             assert app.state.store.board(sid).revision == 1
             ws.send_json({"type": "cancel"})
             assert ws.receive_json()["type"] == "cancelled"
         snapshot = client.get(f"/api/sessions/{sid}").json()
         assert snapshot["board"]["elements"]["note"]["highlighted"] is False
-        assert snapshot["messages"][-1]["content"] == model.written_answer
+        assert snapshot["messages"][-1]["content"] == "\n\n".join(voice.synthesized)
 
 
 class StubVoice:
@@ -82,7 +132,7 @@ class StubVoice:
 
 
 class StubModel:
-    written_answer = r"Веса задают вклад каждого значения. Формула \(p_{\text{model}}\)."
+    spoken_answer = "Веса задают вклад каждого значения."
 
     def __init__(self, segments=None, *, draw=False):
         self.segments = segments
@@ -91,9 +141,15 @@ class StubModel:
 
     async def complete(self, messages, tools, on_text, *, response_schema=None, thinking=False, max_tokens=None):
         if response_schema:
-            if "format" in response_schema.get("properties", {}):
-                return {"role": "assistant", "content": '{"format":"text"}'}
-            self.narration_input = json.loads(messages[-1]["content"])["answer"]
+            fields = response_schema["properties"]
+            if "format" in fields:
+                return {"role": "assistant", "content": '{"format":"lesson"}'}
+            if "points" in fields:
+                return {"role": "assistant", "content": json.dumps({
+                    "title": "Веса", "page_mode": "new", "diagram": None,
+                    "points": [{"text": "Вклад значений", "latex": "w_i v_i"}],
+                })}
+            self.narration_input = json.loads(messages[-1]["content"])
             if self.segments is None:
                 raise ValueError("malformed narration")
             return {"role": "assistant", "content": json.dumps({"segments": self.segments})}
@@ -106,9 +162,9 @@ class StubModel:
                     ]})},
                 }],
             }
-        on_text(self.written_answer[:23])
-        on_text(self.written_answer[23:])
-        return {"role": "assistant", "content": self.written_answer}
+        on_text(self.spoken_answer[:23])
+        on_text(self.spoken_answer[23:])
+        return {"role": "assistant", "content": self.spoken_answer}
 
 
 def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_path):
@@ -117,7 +173,7 @@ def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_pat
             wav = super().synthesize(text, name)
             return b"broken" if len(self.synthesized) == 3 else wav
 
-    segments = [{"text": f"Следующая фраза номер {i}.", "focus": 0} for i in range(12)]
+    segments = [{"text": f"Следующая фраза номер {i}.", "focus": ""} for i in range(12)]
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         voice = FlakyVoice()
@@ -153,7 +209,7 @@ def test_entire_narration_is_delivered_without_playback_acknowledgements(tmp_pat
             assert len(voice.synthesized) == 13
 
 
-def test_narration_failure_preserves_text_and_muted_turn_does_not_request_narration(tmp_path):
+def test_board_survives_narration_failure_and_muted_turn_keeps_transcript(tmp_path):
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         model = StubModel()
@@ -162,20 +218,17 @@ def test_narration_failure_preserves_text_and_muted_turn_does_not_request_narrat
         app.state.voice = voice
         sid = client.post("/api/sessions", json={"title": "Narration failure"}).json()["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
-            for settings, expected in [({}, []), ({"voice": "ru"}, ["voice_error"])]:
-                ws.send_json({"type": "turn", "text": "Кратко о весах", **settings})
-                remaining = []
-                while (event := ws.receive_json())["type"] != "done":
-                    assert event["type"] != "error", event
-                    if event["type"] not in {"status", "user", "delta"}:
-                        remaining.append(event["type"])
-                assert remaining == expected
-                assert bool(model.narration_input) == bool(settings)
-                assert not voice.synthesized
+            ws.send_json({"type": "turn", "text": "Напиши главное о весах."})
+            remaining = []
+            while (event := ws.receive_json())["type"] != "done":
+                assert event["type"] not in {"error", "voice_error"}, event
+                remaining.append(event["type"])
+            assert "board" in remaining and "delta" in remaining and "audio" not in remaining
         snapshot = client.get(f"/api/sessions/{sid}").json()
-        assert [msg["content"] for msg in snapshot["messages"] if msg["role"] == "assistant"] == [
-            model.written_answer, model.written_answer,
-        ]
+        assert snapshot["messages"][-1]["content"] == model.spoken_answer
+        assert snapshot["messages"][-1]["transcript"] is True
+        assert snapshot["messages"][-1]["board_page"] == 1
+        assert voice.synthesized == []
 
 
 def test_followup_speaks_before_generation_finishes_and_stays_in_model_context(tmp_path):
@@ -190,13 +243,13 @@ def test_followup_speaks_before_generation_finishes_and_stays_in_model_context(t
                 return {"role": "assistant", "content": '{"format":"voice"}'}
             question = messages[-1]["content"]
             if question == "А почему веса важны?":
-                assert any(item["content"] == self.written_answer for item in messages)
+                assert any(item["content"] == self.spoken_answer for item in messages)
                 assert not tools
                 on_text(first_phrase + " ")
                 assert await to_thread(allow_finish.wait, 5), "speech did not start during generation"
                 on_text(second_phrase)
                 return {"role": "assistant", "content": f"{first_phrase} {second_phrase}"}
-            if question == "Напиши, чему равна сумма.":
+            if question == "Ответь голосом, чему равна сумма.":
                 assert any(second_phrase in item["content"] for item in messages[:-1])
             return await super().complete(messages, tools, on_text, **kwargs)
 
@@ -210,23 +263,24 @@ def test_followup_speaks_before_generation_finishes_and_stays_in_model_context(t
             ws.send_json({"type": "turn", "text": "Напиши, что такое веса."})
             while (event := ws.receive_json())["type"] != "done":
                 assert event["type"] != "error", event
+            before = client.get(endpoint).json()["board"]
             ws.send_json({"type": "turn", "text": "А почему веса важны?", "voice": "ru"})
             chunks = 0
             while (event := ws.receive_json())["type"] != "done":
-                assert event["type"] not in {"error", "voice_error", "delta", "board", "speech_delta"}, event
+                assert event["type"] not in {"error", "voice_error", "board", "speech_delta"}, event
                 if event["type"] == "user":
-                    assert event["voice_only"] is True
+                    assert event["transcript"] is True
                 if event["type"] == "audio":
                     chunks += 1
                     allow_finish.set()
             assert chunks == 2
-            ws.send_json({"type": "turn", "text": "Напиши, чему равна сумма."})
+            ws.send_json({"type": "turn", "text": "Ответь голосом, чему равна сумма."})
             while (event := ws.receive_json())["type"] != "done":
                 assert event["type"] != "error", event
         snapshot = client.get(endpoint).json()
-        assert snapshot["board"]["revision"] == 0
+        assert snapshot["board"] == before
         assert [msg["content"] for msg in snapshot["messages"] if msg["role"] == "assistant"] == [
-            DialogueModel.written_answer, DialogueModel.written_answer,
+            DialogueModel.spoken_answer, f"{first_phrase} {second_phrase}", DialogueModel.spoken_answer,
         ]
 
 
@@ -244,12 +298,16 @@ def test_microphone_interrupts_spoken_generation_and_starts_a_fresh_turn(tmp_pat
                     await AsyncEvent().wait()
                 finally:
                     interrupted.set()
+            if kwargs.get("response_schema"):
+                return {"content": '{"format":"voice"}'}
+            assert "Spoken language: English" in messages[0]["content"]
             self.next_context = messages[:-1]
             return await super().complete(messages, tools, on_text, **kwargs)
 
     class MicrophoneVoice(StubVoice):
-        def transcribe(self, _audio, _language):
-            return "Напиши, чему равна их сумма."
+        def recognize(self, _audio, languages):
+            assert languages == ("en",)
+            return "What do they add up to?", "en"
 
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
@@ -263,12 +321,12 @@ def test_microphone_interrupts_spoken_generation_and_starts_a_fresh_turn(tmp_pat
                 assert event["type"] not in {"done", "error"}, event
             ws.send_json({"type": "audio_start"})
             ws.send_bytes(b"\x00\x00" * 320)
-            ws.send_json({"type": "audio_end", "request_id": "next"})
+            ws.send_json({"type": "audio_end", "request_id": "next", "languages": ["en"]})
             while (event := ws.receive_json())["type"] != "done":
                 assert event["type"] != "error" and event.get("turn") == "next", event
             assert event["turn"] == "next" and interrupted.is_set()
         assert any(message["content"] == first_question for message in app.state.model.next_context)
         snapshot = client.get(f"/api/sessions/{sid}").json()
         assert [message["content"] for message in snapshot["messages"] if message["role"] == "user"] == [
-            first_question, "Напиши, чему равна их сумма.",
+            first_question, "What do they add up to?",
         ]

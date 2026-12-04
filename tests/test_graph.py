@@ -21,7 +21,7 @@ def test_diagram_route_distinguishes_new_schematics_from_board_edits():
 
 async def test_format_selection_keeps_explicit_requests_and_supports_automatic_diagrams():
     class FormatModel:
-        answer = "diagram"
+        answer = "lesson"
         calls = 0
 
         async def complete(self, messages, *_args, **_kwargs):
@@ -30,21 +30,23 @@ async def test_format_selection_keeps_explicit_requests_and_supports_automatic_d
             return {"content": json.dumps({"format": self.answer})}
 
     model = FormatModel()
-    assert await choose_format(model, "Напиши определение", [], "chat", True) == "text"
-    assert await choose_format(model, "Нарисуй график синуса", [], "chat", True) == "board"
+    assert await choose_format(model, "Напиши определение", [], "chat") == "lesson"
+    assert await choose_format(model, "Нарисуй график синуса", [], "chat") == "board"
     assert model.calls == 0
-    assert await choose_format(model, "Как устроен энкодер и декодер U-Net?", [], "chat", True) == "diagram"
-    assert await choose_format(model, "Объясни без рисунка", [], "chat", True) == "text"
+    assert await choose_format(model, "Как устроен энкодер и декодер U-Net?", [], "chat") == "lesson"
+    assert await choose_format(model, "Объясни без рисунка", [], "chat") == "voice"
     model.answer = "voice"
-    assert await choose_format(model, "А зачем нужны веса?", [], "chat", False) == "text"
-    assert await choose_format(model, "А зачем нужны веса?", [], "chat", True, detailed=True) == "text"
+    assert await choose_format(model, "А зачем нужны веса?", [], "chat") == "voice"
+    assert await choose_format(model, "А зачем нужны веса?", [], "chat", detailed=True) == "lesson"
 
 
 class Model:
     def __init__(self):
         self.calls = 0
 
-    async def complete(self, messages, tools, on_text, *, thinking):
+    async def complete(self, messages, tools, on_text, *, thinking=False, response_schema=None, **kwargs):
+        if response_schema:
+            return {"content": '{"segments":[{"text":"Готово.","focus":"A"}]}'}
         self.calls += 1
         if self.calls == 1:
             return {
@@ -72,7 +74,9 @@ class Model:
 
 
 class InterruptedBoardModel:
-    async def complete(self, messages, tools, on_text, *, thinking):
+    async def complete(self, messages, tools, on_text, *, thinking=False, response_schema=None, **kwargs):
+        if response_schema:
+            return {"content": '{"segments":[{"text":"Готово.","focus":"A"}]}'}
         tool_messages = [message for message in messages if message["role"] == "tool"]
         if len(tool_messages) == 2:
             on_text("Готово.")
@@ -122,38 +126,33 @@ async def test_graph_recovers_from_truncated_board_arguments(tmp_path):
 
 
 async def test_drawing_request_in_chat_creates_scene_when_model_never_calls_a_tool(tmp_path):
-    class ProseModel:
+    class BoardModel:
         page_mode = "new"
 
-        async def complete(self, messages, tools, on_text, *, thinking, response_schema=None):
-            if response_schema:
-                data = json.loads(messages[-1]["content"])
-                assert data["answer"] == self.answer
-                assert not data["current_board"] or "текущей" in data["question"]
-                assert len(messages) == 2
-                return {"role": "assistant", "content": json.dumps({
-                    "page_mode": self.page_mode,
-                    "nodes": [{"label": "Скрытое состояние" if "RNN" in self.answer else "Запросы",
+        async def complete(self, messages, tools, on_text, *, response_schema, **kwargs):
+            data = json.loads(messages[-1]["content"])
+            if "segments" in response_schema["properties"]:
+                return {"role": "assistant", "content": '{"segments":[{"text":"Готово.","focus":"A"}]}'}
+            assert not data["current_board"] or "текущей" in data["question"]
+            assert "answer" not in data
+            is_rnn = "RNN" in data["question"]
+            return {"role": "assistant", "content": json.dumps({
+                "title": "RNN" if is_rnn else "Механизм внимания",
+                "page_mode": self.page_mode,
+                "points": [{"text": "Основная идея", "latex": "QK^T"}],
+                "diagram": {
+                    "nodes": [{"label": "Скрытое состояние" if is_rnn else "Запросы",
                                "column": 0, "latex": "Q"},
-                              {"label": "Выход" if "RNN" in self.answer else "Веса",
-                               "column": 1, "latex": ""}],
+                              {"label": "Выход" if is_rnn else "Веса", "column": 1, "latex": ""}],
                     "edges": [{"source": 0, "target": 1, "latex": ""}],
-                    "sections": [],
-                    "notes": [],
-                })}
-            self.answer = (
-                "RNN переносит скрытое состояние."
-                if "RNN" in messages[-1]["content"] else "На схеме запросы задают веса."
-            )
-            if "RNN" in self.answer:
-                assert "Запросы" not in messages[0]["content"]
-            on_text(self.answer)
-            return {"role": "assistant", "content": self.answer}
+                    "sections": [], "notes": [],
+                },
+            })}
 
     store = Store(tmp_path / "data.db")
     sid = store.create("Attention")["id"]
     async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "graph.db")) as saver:
-        model = ProseModel()
+        model = BoardModel()
         ctx = TurnContext(sid, model, store, Board(), lambda action: store.board_action(sid, action, uuid4().hex))
         graph = build_graph(saver)
         config = {"configurable": {"thread_id": sid}}
@@ -164,7 +163,7 @@ async def test_drawing_request_in_chat_creates_scene_when_model_never_calls_a_to
         assert store.board(sid).revision == 1
         assert {element.label for element in store.board(sid).elements.values()} >= {"Запросы", "Веса"}
         event_types = [event["type"] for event in events]
-        assert event_types.index("delta") < event_types.index("board")
+        assert event_types.index("board") < event_types.index("narration")
         first = store.board(sid)
         second = await graph.ainvoke({"text":"Нарисуй новую схему RNN"}, config, context=ctx)
         assert second["history"][-1]["board_page"] == 2
@@ -176,6 +175,7 @@ async def test_drawing_request_in_chat_creates_scene_when_model_never_calls_a_to
         continued = await graph.ainvoke({"text":"Нарисуй схему с деталями текущей"}, config, context=ctx)
         assert continued["history"][-1]["board_page"] == 2
         assert previous_elements < set(store.board(sid).elements)
+        assert [el.number for el in store.board(sid).elements.values() if el.kind == "lesson_point"] == [1, 2]
 
 
 async def test_graph_calls_board_tool_then_persists_visible_transcript(tmp_path):
@@ -192,3 +192,37 @@ async def test_graph_calls_board_tool_then_persists_visible_transcript(tmp_path)
         snapshot = await build_graph(saver).aget_state(config)
         assert snapshot.values["history"][-1]["role"] == "assistant"
         assert store.board(sid).elements["a"].label == "Matrix"
+
+
+async def test_requested_article_diagram_uses_retrieved_source(tmp_path):
+    class ArticleModel:
+        async def complete(self, messages, tools, on_text, *, response_schema=None, **kwargs):
+            fields = (response_schema or {}).get("properties", {})
+            if "points" in fields:
+                assert "ORION-742" in json.loads(messages[-1]["content"])["source_notes"]
+                return {"content": json.dumps({
+                    "title": "Article outline", "points": [{"text": "ORION-742 [Article, p. 2]", "latex": ""}],
+                })}
+            if "segments" in fields:
+                return {"content": '{"segments":[{"text":"The identifier is on page two.","focus":"A"}]}'}
+            if messages[-1]["role"] == "tool":
+                passages = json.loads(messages[-1]["content"])
+                assert passages[0]["page"] == 2 and "ORION-742" in passages[0]["text"]
+                return {"role": "assistant", "content": "The document describes identifier ORION-742 on page two."}
+            assert any(item["function"]["name"] == "find_material" for item in tools)
+            return {"role": "assistant", "content": "", "tool_calls": [{
+                "type": "function", "id": "sources",
+                "function": {"name": "find_material", "arguments": '{"query":"identifier"}'},
+            }]}
+
+    store = Store(tmp_path / "data.db")
+    sid = store.create("Article")["id"]
+    store.add_document(sid, "Article", [("The identifier is ORION-742.", 2)])
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "graph.db")) as saver:
+        ctx = TurnContext(sid, ArticleModel(), store, Board(), lambda action: store.board_action(sid, action, "a1"))
+        result = await build_graph(saver).ainvoke(
+            {"text": "Draw a diagram of the article.", "mode": "article", "language": "en"},
+            {"configurable": {"thread_id": sid}}, context=ctx,
+        )
+    assert result["history"][-1]["content"] == "The identifier is on page two."
+    assert any("ORION-742" in el.label for el in store.board(sid).elements.values())

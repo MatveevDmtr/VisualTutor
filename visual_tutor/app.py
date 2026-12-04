@@ -27,16 +27,18 @@ from .config import Settings
 from .documents import MAX_DOCUMENT_BYTES, extract
 from .embedding import Embeddings
 from .llm import LlamaClient
-from .narration import narrate
 from .store import Store
 from .voice import (
+    LANGUAGES,
     MAX_PCM,
     NARRATION_RATE,
+    Language,
     Voice,
     encode_wav,
     narration_pcm,
     select_voice,
     split_spoken_phrases,
+    text_language,
 )
 
 LOG = logging.getLogger(__name__)
@@ -51,7 +53,8 @@ class Turn(BaseModel):
     mode: Literal["chat", "lesson", "article", "demo", "quiz"] = "chat"
     thinking: bool = False
     voice: str | None = Field(default=None, max_length=40)
-    language: Literal["ru", "en"] | None = None
+    language: Language | None = None
+    languages: tuple[Language, ...] = Field(default=LANGUAGES, min_length=1, max_length=len(LANGUAGES))
     request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -63,7 +66,7 @@ def origin_allowed(origin: str | None, host: str | None) -> bool:
 
 
 def graph_config(session: str) -> dict:
-    return {"configurable": {"thread_id": session}, "recursion_limit": 12}
+    return {"configurable": {"thread_id": session}, "recursion_limit": 14}
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -256,7 +259,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             voice_name = None
             first_delta = None
             first_audio = None
-            voice_only = False
             speech_tail = ""
             text = request.text.strip()
             recognizing = audio is not None
@@ -269,9 +271,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     except (ValueError, RuntimeError, ImportError, OSError, EOFError, WaveError) as exc:
                         error = exc
                 LOG.warning("Local TTS failed (%s)", type(error).__name__)
-                message = "Не удалось озвучить один из фрагментов."
-                if not voice_only:
-                    message += " Текст доступен в диалоге."
+                message = "Не удалось озвучить один из фрагментов. Транскрипт доступен в диалоге."
                 await send({"type": "voice_error", "turn": turn_id, "message": message})
                 return b""
 
@@ -311,6 +311,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     pcm.extend(bytes(2 * NARRATION_RATE * 400 // 1000))
                     await send_audio(pcm, cues)
 
+            async def send_transcript(text: str):
+                nonlocal first_delta
+                if first_delta is None:
+                    first_delta = time.monotonic() - now
+                await send({"type": "delta", "turn": turn_id, "text": text})
+
             def apply(action):
                 return store.board_action(sid, action, uuid4().hex)
 
@@ -322,8 +328,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "text": "Распознаю речь" if audio else "Готовлю ответ",
                     }
                 )
+                languages = tuple(dict.fromkeys(request.languages))
+                if request.language in languages:
+                    languages = (request.language,)
                 if audio is not None:
-                    text = await asyncio.to_thread(voice.transcribe, audio, request.language)
+                    text, language = await asyncio.to_thread(voice.recognize, audio, languages)
+                else:
+                    language = text_language(text, languages)
                 if not text:
                     message = (
                         "Речь не распознана. Проверьте микрофон и повторите."
@@ -333,7 +344,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await send({"type": "error", "turn": turn_id, "message": message})
                     return
                 recognizing = False
-                voice_name = select_voice(request.voice, text, voice.describe()["voices"])
+                voice_name = select_voice(request.voice, language, voice.describe()["voices"])
+                if request.voice and not voice_name:
+                    await send({"type": "voice_error", "turn": turn_id,
+                                "message": "Голос для языка реплики недоступен. Ответ появится в транскрипте."})
                 initial_board = store.board(sid)
                 ctx = TurnContext(sid, app.state.model, store, initial_board, apply, app.state.embeddings)
                 config = graph_config(sid)
@@ -341,7 +355,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     async with asyncio.timeout(270):
                         async for event in app.state.graph.astream(
                             {"text": text, "mode": request.mode, "thinking": request.thinking,
-                             "voice_language": voice_name},
+                             "language": language},
                             config,
                             context=ctx,
                             stream_mode="custom",
@@ -349,33 +363,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         ):
                             kind = event["type"]
                             if kind == "speech_delta":
-                                phrases, speech_tail = split_spoken_phrases(speech_tail + event["text"])
-                                for phrase in phrases:
-                                    await play_phrase(phrase)
-                                continue
-                            if kind == "user":
-                                voice_only = event["voice_only"]
-                            if kind == "delta" and first_delta is None:
-                                first_delta = time.monotonic() - now
-                            await send(event | {"turn": turn_id})
-                    if voice_only:
+                                await send_transcript(event["text"])
+                                if voice_name:
+                                    phrases, speech_tail = split_spoken_phrases(speech_tail + event["text"])
+                                    for phrase in phrases:
+                                        await play_phrase(phrase)
+                            elif kind == "narration":
+                                narration = event["segments"]
+                                await send_transcript("\n\n".join(text for text, _ in narration))
+                                if voice_name:
+                                    await play_narration(narration)
+                            else:
+                                await send(event | {"turn": turn_id})
+                    if voice_name and speech_tail:
                         await play_phrase(speech_tail)
-                    elif voice_name:
-                        await send({"type": "status", "turn": turn_id, "text": "Готовлю устное объяснение"})
-                        snapshot = await app.state.graph.aget_state(config)
-                        answer = snapshot.values["history"][-1]["content"]
-                        try:
-                            async with asyncio.timeout(100):
-                                narration = await narrate(ctx.model, text, answer, voice_name, initial_board, ctx.board)
-                        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
-                            LOG.warning("Local narration failed (%s)", type(exc).__name__)
-                            await send({
-                                "type": "voice_error",
-                                "turn": turn_id,
-                                "message": "Не удалось подготовить устное объяснение. Ответ доступен в диалоге.",
-                            })
-                        else:
-                            await play_narration(narration)
                 await send(
                     {
                         "type": "done",

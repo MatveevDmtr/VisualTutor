@@ -2,12 +2,13 @@
 
 import re
 from collections import deque
+from collections.abc import Callable
 
 MATH_SPAN = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]|(?<!\\)\$\$(.*?)\$\$|(?<!\\)\$([^$\n]+)\$", re.DOTALL)
 MATH_TOKEN = re.compile(r"\\[A-Za-z]+|\d+(?:\.\d+)?|[A-Z](?![a-z])|[A-Za-z]+|[А-Яа-яЁё]+|\S")
 BARE_INDEX = re.compile(r"(?<![\w\\])(?:[A-Z]{1,4}|[a-z])(?:[_^](?:\{[A-Za-z0-9]+\}|[A-Za-z0-9]+))+(?!\w)")
 LATIN_TOKEN = r"[A-Za-z][A-Za-z0-9]*(?:[-.'’][A-Za-z0-9]+)*"
-LATIN_RUN = re.compile(rf"(?<![A-Za-z0-9]){LATIN_TOKEN}(?: +{LATIN_TOKEN})*")
+LATIN_WORD = re.compile(rf"(?<![A-Za-z0-9]){LATIN_TOKEN}")
 NUMBER = re.compile(r"\b(\d+)[.,](\d+)\b")
 TOKEN_INFLECTION = re.compile(r"\bтокен(?:ами|ах|ам|ов|ом|а|у|е|ы)?\b", re.IGNORECASE)
 INITIALISM = re.compile(r"\b([A-Z]{2,})(?:[-‑–]?(\d+))?\b")
@@ -187,14 +188,18 @@ RUSSIAN_LETTERS = dict(
     )
 )
 GLOSSARY = {
-    "self-attention": "механизм самовнимания",
-    "cross-attention": "перекрёстное внимание",
-    "attention": "внимание",
+    "self-attention": "сэлф-атте́ншн",
+    "cross-attention": "кросс-атте́ншн",
+    "attention": "атте́ншн",
+    "layer normalization": "лэйер нормализе́йшн",
+    "gradient descent": "грэ́йдиент дисэ́нт",
+    "key-value cache": "ки вэ́лью кэш",
+    "dropout": "дро́паут",
     "softmax": "софтма́кс",
     "embedding": "эмбе́ддинг",
     "embeddings": "эмбе́ддинги",
     "transformer": "трансфо́рмер",
-    "backpropagation": "обратное распространение ошибки",
+    "backpropagation": "бэкпропаге́йшн",
     "PyTorch": "Пайто́рч",
     "Qwen": "Квэ́н",
     "LoRA": "Ло́ра",
@@ -206,7 +211,17 @@ INITIALISM_LETTERS = RUSSIAN_LETTERS | {
 }
 WORDS = re.compile(r"\b(?:" + "|".join(map(re.escape, GLOSSARY)) + r")\b", re.IGNORECASE)
 TERM_PRONUNCIATION = {term.casefold(): value for term, value in GLOSSARY.items()}
-FORMULA_IN_TEXT = ("формула приведена в тексте", "formula shown in the text")
+FORMULA_IN_TEXT = ("формула приведена на доске", "formula shown on the board")
+IPA_TO_CYRILLIC = {
+    "aɪ": "ай", "eɪ": "эй", "oʊ": "оу", "aʊ": "ау", "ɔɪ": "ой", "tʃ": "ч", "dʒ": "дж",
+    "i": "и", "ɪ": "и", "e": "э", "ɛ": "э", "æ": "э", "ɑ": "а", "ɒ": "о",
+    "ʌ": "а", "ə": "э", "ɚ": "эр", "ɝ": "ёр", "ɔ": "о", "o": "о", "ʊ": "у", "u": "у",
+    "p": "п", "b": "б", "t": "т", "d": "д", "k": "к", "g": "г", "ɡ": "г",
+    "f": "ф", "v": "в", "θ": "с", "ð": "з", "s": "с", "z": "з", "ʃ": "ш", "ʒ": "ж",
+    "h": "х", "m": "м", "n": "н", "ŋ": "нг", "l": "л", "ɹ": "р", "r": "р", "w": "у", "j": "й",
+    "ɾ": "т", " ": " ",
+}
+IPA_SOUND = re.compile("|".join(IPA_TO_CYRILLIC))
 
 
 def _decimal(match: re.Match, english: bool) -> str:
@@ -375,9 +390,18 @@ def normalize(text: str, language: str = "ru", *, preserve_english: bool = False
     return re.sub(r"\s+([,.!?;:])", r"\1", text)
 
 
-def russian_pronunciation(text: str) -> str:
+def russian_pronunciation(text: str, phonemes: Callable[[str], str] | None = None) -> str:
     spoken = normalize(text, "ru")
-    return LATIN_RUN.sub(
-        lambda match: " ".join(INITIALISM_LETTERS.get(char.lower(), char) for char in match[0] if char != " "),
-        spoken,
-    )
+
+    def pronounce(match: re.Match) -> str:
+        word = match[0]
+        if phonemes and len(word) > 1 and not any(character.isdigit() for character in word):
+            try:
+                sounds = IPA_SOUND.findall(phonemes(word))
+                if sounds:
+                    return "".join(IPA_TO_CYRILLIC[sound] for sound in sounds)
+            except (ImportError, OSError, RuntimeError, ValueError):
+                pass
+        return " ".join(INITIALISM_LETTERS.get(char.lower(), char) for char in word)
+
+    return LATIN_WORD.sub(pronounce, spoken)

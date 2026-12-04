@@ -50,7 +50,7 @@ def test_names_initialisms_and_reads_recurrence_in_math_environment():
     assert "формула приведена" not in spoken
 
 
-def test_mixed_speech_switches_engine_and_keeps_formula_in_the_russian_track(monkeypatch):
+def test_mixed_speech_keeps_terms_and_formula_in_one_russian_track(monkeypatch):
     voice = Voice(None, {})
     monkeypatch.setattr(voice, "describe", lambda: {"voices": ["ru", "en"]})
     calls = []
@@ -62,9 +62,25 @@ def test_mixed_speech_switches_engine_and_keeps_formula_in_the_russian_track(mon
 
     monkeypatch.setattr(voice, "_synthesize_text", render, raising=False)
     wav = voice.synthesize(r"Сначала layer normalization, затем \(p_{\text{model}}=\sqrt{x}\).", "ru")
-    assert [name for _, name in calls] == ["ru", "en", "ru"]
-    assert calls[1][0] == "layer normalization"
-    assert "с индексом модели" in calls[2][0]
-    assert "корень из икс" in calls[2][0]
+    assert [name for _, name in calls] == ["ru"]
+    assert "лэйер нормализ" in calls[0][0]
+    assert "с индексом модели" in calls[0][0]
+    assert "корень из икс" in calls[0][0]
     with wave.open(BytesIO(wav)) as sound:
-        assert sound.readframes(sound.getnframes()) == b"\x01\x00" * 100 + b"\x02\x00" * 100 + b"\x01\x00" * 100
+        assert sound.readframes(sound.getnframes()) == b"\x01\x00" * 100
+
+
+def test_whisper_detects_and_decodes_only_selected_languages(tmp_path):
+    from types import SimpleNamespace
+
+    class Whisper:
+        def detect_language(self, **_kwargs):
+            return "ko", .52, [("ko", .52), ("en", .33), ("ru", .12)]
+
+        def transcribe(self, _samples, *, language, **_kwargs):
+            return [SimpleNamespace(text=language)], None
+
+    voice = Voice(tmp_path, {})
+    voice._stt = Whisper()
+    assert voice.recognize(b"\0" * 3200, ("ru", "en")) == ("en", "en")
+    assert voice.recognize(b"\0" * 3200, ("ru",)) == ("ru", "ru")
