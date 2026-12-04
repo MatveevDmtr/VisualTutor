@@ -14,6 +14,7 @@ export type Snapshot = { board: Board; messages: Message[]; documents: DocumentI
 export type Health = { ok: boolean; model: string; input: boolean; voices: string[] };
 export type Event = {
   type: string; turn?: string; text?: string; message?: string; board?: Board;
+  voice_only?: boolean;
   wav?: string; duration_ms?: number;
   cues?: { start_ms: number; focus: string | null }[];
   focus?: string | null;

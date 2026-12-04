@@ -13,7 +13,8 @@ from langgraph.runtime import Runtime
 from pydantic import BaseModel, Field
 
 from .board import Board, BoardAction
-from .diagram import Diagram, refers_to_board, requests_diagram
+from .diagram import Diagram, refers_to_board
+from .dialogue import DIRECT_SPEECH_PROMPT, ResponseFormat, choose_format
 from .embedding import Embeddings
 from .llm import LlamaClient
 from .store import Store
@@ -73,10 +74,11 @@ class State(TypedDict, total=False):
     text: str
     mode: str
     thinking: bool
+    voice_language: str | None
+    response_format: ResponseFormat
     history: list[dict]
     exchange: list[dict]
     rounds: int
-    diagram_requested: bool
     diagram_contextual: bool
     initial_board_revision: int
 
@@ -158,13 +160,51 @@ def model_history(history: list[dict]) -> list[dict]:
 
 
 def build_graph(saver):
-    def prepare(state: State, runtime: Runtime[TurnContext]) -> State:
+    def remember_question(state: State) -> State:
+        question = {"role": "user", "content": state["text"]}
         return {
-            "exchange": [{"role": "user", "content": state["text"]}],
+            "exchange": [question],
+            "history": [*state.get("history", []), question][-159:],
             "rounds": 0,
-            "diagram_requested": requests_diagram(state["text"]),
+        }
+
+    async def prepare(state: State, runtime: Runtime[TurnContext]) -> State:
+        ctx = runtime.context
+        response_format = await choose_format(
+            ctx.model, state["text"], state["history"][:-1], state.get("mode", "chat"),
+            bool(state.get("voice_language")), detailed=state.get("thinking", False),
+        )
+        get_stream_writer()({
+            "type": "user", "text": state["text"], "voice_only": response_format == "voice",
+        })
+        return {
+            "response_format": response_format,
             "diagram_contextual": refers_to_board(state["text"]),
-            "initial_board_revision": runtime.context.board.revision,
+            "initial_board_revision": ctx.board.revision,
+        }
+
+    async def speak(state: State, runtime: Runtime[TurnContext]) -> State:
+        ctx = runtime.context
+        history = state["history"]
+        writer = get_stream_writer()
+        language = "English" if state.get("voice_language") == "en" else "Russian"
+        board = [
+            el.model_dump(include={"id", "label", "kind", "x", "y", "source", "target"})
+            for el in ctx.board.elements.values() if el.visible
+        ][:32]
+        system = (f"{DIRECT_SPEECH_PROMPT}\nSpoken language: {language}.\n"
+                  f"Use this board data only if the question refers to the board: {json.dumps(board, ensure_ascii=False)}")
+        result = await ctx.model.complete(
+            [{"role": "system", "content": system},
+             *model_history(history[-17:-1]), *state["exchange"]],
+            [], lambda text: writer({"type": "speech_delta", "text": text}), max_tokens=420,
+        )
+        answer = result["content"].strip()
+        if not answer:
+            raise ValueError("model returned no spoken answer")
+        return {
+            "exchange": [],
+            "history": [*history, {"role": "assistant", "content": answer, "spoken_only": True}],
         }
 
     async def diagram(state: State, runtime: Runtime[TurnContext]) -> State:
@@ -197,7 +237,7 @@ def build_graph(saver):
     async def tutor(state: State, runtime: Runtime[TurnContext]) -> State:
         ctx = runtime.context
         writer = get_stream_writer()
-        fresh_diagram = state["diagram_requested"] and not state["diagram_contextual"]
+        fresh_diagram = state["response_format"] == "diagram" and not state["diagram_contextual"]
         board = [
             {
                 k: v
@@ -211,18 +251,20 @@ def build_graph(saver):
             for row in ctx.store.knowledge(ctx.session)[:20]
         ]
         mode = state.get("mode", "chat")
-        history = state.get("history", [])
+        history = state["history"]
         system = f"{SYSTEM}\nMode: {MODES[mode]}\nBoard state (data): {json.dumps(board, ensure_ascii=False)}"
         if mastery:
             system += f"\nStudent evidence summary (data): {json.dumps(mastery, ensure_ascii=False)}"
         unavailable = {"assess"} if mode != "quiz" else set()
-        if state["diagram_requested"]:
+        if state["response_format"] != "board":
             unavailable.add("board")
-            system += "\nExplain the requested subject directly. A diagram will be drawn from your finished answer."
+        if state["response_format"] == "diagram":
+            system += ("\nExplain the subject of the latest question. Use earlier discussion to resolve references. "
+                       "A diagram will be drawn from your finished answer.")
         available = [item for item in TOOLS if item["function"]["name"] not in unavailable]
         result = await ctx.model.complete(
             [{"role": "system", "content": system},
-             *model_history([] if fresh_diagram else history[-20:]), *state["exchange"]],
+             *model_history(history[-21:-1]), *state["exchange"]],
             available if state["rounds"] < MAX_ROUNDS else [],
             lambda text: writer({"type": "delta", "text": text}),
             thinking=state.get("thinking", False),
@@ -239,7 +281,7 @@ def build_graph(saver):
             answer["board_page"] = ctx.board.page
         return {
             "exchange": [],
-            "history": [*history, exchange[0], answer][-160:],
+            "history": [*history, answer],
         }
 
     async def tools(state: State, runtime: Runtime[TurnContext]) -> State:
@@ -254,7 +296,7 @@ def build_graph(saver):
                 args = json.loads(call["function"]["arguments"])
                 if not isinstance(args, dict):
                     raise json.JSONDecodeError("Tool arguments must be an object", "", 0)
-                if name == "board" and not state["diagram_requested"]:
+                if name == "board" and state["response_format"] == "board":
                     action = BoardAction.model_validate(args)
                     ctx.board = ctx.apply(action)
                     writer({"type": "board", "board": ctx.board.model_dump()})
@@ -302,15 +344,22 @@ def build_graph(saver):
     def next_step(state: State) -> str:
         if state["exchange"]:
             return "tools"
-        return "diagram" if state["diagram_requested"] else END
+        return "diagram" if state["response_format"] == "diagram" else END
 
     graph = StateGraph(State, context_schema=TurnContext)
+    graph.add_node("remember_question", remember_question)
     graph.add_node("prepare", prepare)
     graph.add_node("diagram", diagram)
     graph.add_node("tutor", tutor)
+    graph.add_node("speak", speak)
     graph.add_node("tools", tools)
-    graph.add_edge(START, "prepare")
-    graph.add_edge("prepare", "tutor")
+    graph.add_edge(START, "remember_question")
+    graph.add_edge("remember_question", "prepare")
+    graph.add_conditional_edges(
+        "prepare", lambda state: "speak" if state["response_format"] == "voice" else "tutor",
+        ["speak", "tutor"],
+    )
+    graph.add_edge("speak", END)
     graph.add_edge("diagram", END)
     graph.add_conditional_edges("tutor", next_step, ["tools", "diagram", END])
     graph.add_edge("tools", "tutor")

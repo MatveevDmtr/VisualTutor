@@ -29,7 +29,15 @@ from .embedding import Embeddings
 from .llm import LlamaClient
 from .narration import narrate
 from .store import Store
-from .voice import MAX_PCM, NARRATION_RATE, Voice, encode_wav, narration_pcm, select_voice
+from .voice import (
+    MAX_PCM,
+    NARRATION_RATE,
+    Voice,
+    encode_wav,
+    narration_pcm,
+    select_voice,
+    split_spoken_phrases,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -128,7 +136,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         snapshot = await app.state.graph.aget_state(graph_config(sid))
         return {
             "board": board.model_dump(),
-            "messages": snapshot.values.get("history", []),
+            "messages": [message for message in snapshot.values.get("history", []) if not message.get("spoken_only")],
             "documents": store.documents(sid),
             "knowledge": store.knowledge(sid),
         }
@@ -248,42 +256,60 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             voice_name = None
             first_delta = None
             first_audio = None
+            voice_only = False
+            speech_tail = ""
             text = request.text.strip()
             recognizing = audio is not None
 
-            async def play(narration: list[tuple[str, str | None]]):
+            async def render_phrase(phrase: str) -> bytes:
+                for _ in range(2):
+                    try:
+                        wav = await asyncio.to_thread(voice.synthesize, phrase, voice_name)
+                        return narration_pcm(wav)
+                    except (ValueError, RuntimeError, ImportError, OSError, EOFError, WaveError) as exc:
+                        error = exc
+                LOG.warning("Local TTS failed (%s)", type(error).__name__)
+                message = "Не удалось озвучить один из фрагментов."
+                if not voice_only:
+                    message += " Текст доступен в диалоге."
+                await send({"type": "voice_error", "turn": turn_id, "message": message})
+                return b""
+
+            async def send_audio(pcm: bytes | bytearray, cues: list[dict]):
                 nonlocal first_audio
+                if first_audio is None:
+                    first_audio = time.monotonic() - now
+                await send({
+                    "type": "audio", "turn": turn_id,
+                    "wav": base64.b64encode(encode_wav(pcm, NARRATION_RATE)).decode("ascii"),
+                    "duration_ms": round(len(pcm) * 500 / NARRATION_RATE),
+                    "cues": cues,
+                })
+
+            async def play_phrase(phrase: str):
+                if not phrase.strip():
+                    return
+                fragment = await render_phrase(phrase)
+                if fragment:
+                    lead_in = bytes(2 * NARRATION_RATE * 450 // 1000) if first_audio is None else b""
+                    await send_audio(lead_in + fragment, [])
+
+            async def play_narration(narration: list[tuple[str, str | None]]):
                 # Leave the output device time to start before the first syllable.
                 pcm = bytearray(2 * NARRATION_RATE * 450 // 1000)
                 pause = bytes(2 * NARRATION_RATE * 140 // 1000)
                 cues = []
                 for phrase, focus in narration:
-                    for attempt in range(2):
-                        try:
-                            wav = await asyncio.to_thread(voice.synthesize, phrase, voice_name)
-                            fragment = narration_pcm(wav)
-                        except (ValueError, RuntimeError, ImportError, OSError, EOFError, WaveError) as exc:
-                            if attempt == 1:
-                                LOG.warning("Local TTS failed (%s)", type(exc).__name__)
-                                await send({
-                                    "type": "voice_error", "turn": turn_id,
-                                    "message": "Не удалось озвучить один из фрагментов. Текст доступен в диалоге.",
-                                })
-                        else:
-                            if cues:
-                                pcm.extend(pause)
-                            cues.append({"start_ms": round(len(pcm) * 500 / NARRATION_RATE), "focus": focus})
-                            pcm.extend(fragment)
-                            break
+                    fragment = await render_phrase(phrase)
+                    if not fragment:
+                        continue
+                    if cues:
+                        pcm.extend(pause)
+                    cues.append({"start_ms": round(len(pcm) * 500 / NARRATION_RATE), "focus": focus})
+                    pcm.extend(fragment)
                 if cues:
                     pcm.extend(bytes(2 * NARRATION_RATE * 400 // 1000))
-                    first_audio = time.monotonic() - now
-                    await send({
-                        "type": "audio", "turn": turn_id,
-                        "wav": base64.b64encode(encode_wav(pcm, NARRATION_RATE)).decode("ascii"),
-                        "duration_ms": round(len(pcm) * 500 / NARRATION_RATE),
-                        "cues": cues,
-                    })
+                    await send_audio(pcm, cues)
 
             def apply(action):
                 return store.board_action(sid, action, uuid4().hex)
@@ -308,22 +334,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     return
                 recognizing = False
                 voice_name = select_voice(request.voice, text, voice.describe()["voices"])
-                await send({"type": "user", "turn": turn_id, "text": text})
                 initial_board = store.board(sid)
                 ctx = TurnContext(sid, app.state.model, store, initial_board, apply, app.state.embeddings)
                 config = graph_config(sid)
                 with tracing_context(enabled=False):
                     async with asyncio.timeout(270):
                         async for event in app.state.graph.astream(
-                            {"text": text, "mode": request.mode, "thinking": request.thinking},
+                            {"text": text, "mode": request.mode, "thinking": request.thinking,
+                             "voice_language": voice_name},
                             config,
                             context=ctx,
                             stream_mode="custom",
+                            durability="sync",
                         ):
-                            await send(event | {"turn": turn_id})
-                            if event["type"] == "delta" and first_delta is None:
+                            kind = event["type"]
+                            if kind == "speech_delta":
+                                phrases, speech_tail = split_spoken_phrases(speech_tail + event["text"])
+                                for phrase in phrases:
+                                    await play_phrase(phrase)
+                                continue
+                            if kind == "user":
+                                voice_only = event["voice_only"]
+                            if kind == "delta" and first_delta is None:
                                 first_delta = time.monotonic() - now
-                    if voice_name:
+                            await send(event | {"turn": turn_id})
+                    if voice_only:
+                        await play_phrase(speech_tail)
+                    elif voice_name:
                         await send({"type": "status", "turn": turn_id, "text": "Готовлю устное объяснение"})
                         snapshot = await app.state.graph.aget_state(config)
                         answer = snapshot.values["history"][-1]["content"]
@@ -338,7 +375,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 "message": "Не удалось подготовить устное объяснение. Ответ доступен в диалоге.",
                             })
                         else:
-                            await play(narration)
+                            await play_narration(narration)
                 await send(
                     {
                         "type": "done",

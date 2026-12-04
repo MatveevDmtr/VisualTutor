@@ -57,6 +57,7 @@ function App() {
   const ws = useRef<WebSocket|null>(null);
   const player = useRef<HTMLAudioElement|null>(null);
   const audio = useRef<{ play: () => void; release: () => void } | null>(null);
+  const queuedAudio = useRef<Event[]>([]);
   const activeTurn = useRef<string | null>(null);
   const micSetup = useRef<object | null>(null);
   const microphone = useRef(toggleRecording);
@@ -108,6 +109,7 @@ function App() {
   };
 
   function silence() {
+    queuedAudio.current = [];
     audio.current?.release();
     audio.current = null;
     setPlaying(false);
@@ -123,13 +125,14 @@ function App() {
     void element.play().catch(() => undefined);
   }
 
-  function playAudio(next: Event) {
-    if (!next.wav) return;
+  function playNextAudio() {
+    if (audio.current) return;
+    const next = queuedAudio.current.shift();
+    if (!next?.wav) return;
     const binary = atob(next.wav);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
     const source = URL.createObjectURL(new Blob([bytes], {type:"audio/wav"}));
-    audio.current?.release();
     const a = player.current ?? (player.current = new Audio());
     const clip = { play, release };
     const cues = next.cues ?? [{start_ms:0, focus:next.focus ?? null}];
@@ -157,6 +160,7 @@ function App() {
         setPlaying(false);
         setAudioBlocked(false);
         setFocus(null);
+        playNextAudio();
       }
     }
     function unavailable() {
@@ -254,7 +258,12 @@ function App() {
         if (e.type === "cancelled" && activeTurn.current) return;
         if (e.type === "status") { setBusy(true); setStatus(e.text ?? "Готовлю ответ"); }
         if (e.type === "user" && e.text) {
-          setMessages(old=>[...old, {role:"user",content:e.text!}, {role:"assistant",content:""}]);
+          setMessages(old => {
+            const updated: Message[] = [...old, {role:"user", content:e.text!}];
+            if (!e.voice_only) updated.push({role:"assistant", content:""});
+            return updated;
+          });
+          if (e.voice_only) setStatus("Готовлю голосовой ответ");
         }
         if (e.type === "delta" && e.text) {
           setStatus("Преподаватель отвечает");
@@ -267,7 +276,10 @@ function App() {
           const next = e.board;
           setBoard(old => next.revision >= old.revision ? next : old);
         }
-        if (e.type === "audio" && e.wav) playAudio(e);
+        if (e.type === "audio" && e.wav) {
+          queuedAudio.current.push(e);
+          playNextAudio();
+        }
         if (e.type === "cancelled" || e.type === "done" || e.type === "error") {
           if (e.type === "error") { activeTurn.current = null; silence(); }
           setBusy(false); setStatus("Готов к уроку");
@@ -302,7 +314,11 @@ function App() {
   }, []);
 
   function send(text: string, selectedMode = mode) {
-    if (!text.trim() || busy || playing || recording) return;
+    if (!text.trim() || recording || micSetup.current) return;
+    if (ws.current?.readyState !== WebSocket.OPEN) {
+      setNotice("Соединение устанавливается. Повторите отправку."); return;
+    }
+    if (busy || audio.current) stop();
     enableAudio();
     const request_id = crypto.randomUUID();
     if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking})) {
@@ -345,6 +361,7 @@ function App() {
     if (!navigator.mediaDevices?.getUserMedia) {
       setNotice("Микрофон доступен при открытии локального адреса или HTTPS."); return;
     }
+    if (busy || audio.current) stop();
     enableAudio();
     let ctx: AudioContext | undefined, stream: MediaStream | undefined;
     const id = current.current;
@@ -592,7 +609,7 @@ function App() {
                   {recording?"■ Завершить запись":micPending?"Подключаю микрофон…":"♩ Микрофон"} <kbd>Alt+M</kbd>
                 </button>
                 <button type="button" className="ghost" onClick={stop} aria-label="Остановить ответ">■</button>
-                <button className="send" type="submit" disabled={!input.trim()||busy||playing||recording||!sid} aria-label="Отправить сообщение">↑</button>
+                <button className="send" type="submit" disabled={!input.trim()||recording||micPending||!sid} aria-label="Отправить сообщение">↑</button>
               </div>
               <details className="voice-settings">
                 <summary>Настройки звука</summary>

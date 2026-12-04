@@ -15,6 +15,26 @@ NARRATION_RATE = 24_000
 MAX_PCM = 2 * SAMPLE_RATE * 90
 HOTWORDS = "attention self-attention softmax backpropagation PyTorch Qwen LoRA gradient descent flow matching"
 LOG = logging.getLogger(__name__)
+SENTENCE_END = re.compile(r"[.!?…](?=\s)")
+
+
+def split_spoken_phrases(text: str) -> tuple[list[str], str]:
+    """Release complete phrases as model tokens arrive, retaining the unfinished tail."""
+    phrases = []
+    text = text.lstrip()
+    while text:
+        boundary = SENTENCE_END.search(text, 20, 320)
+        if boundary:
+            end = boundary.end()
+        elif len(text) > 320:
+            end = text.rfind(" ", 0, 300)
+            if end <= 0:
+                end = 300
+        else:
+            break
+        phrases.append(text[:end])
+        text = text[end:].lstrip()
+    return phrases, text
 
 
 def select_voice(requested: str | None, text: str, available: list[str]) -> str | None:

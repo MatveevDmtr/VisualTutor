@@ -1,7 +1,10 @@
 import base64
 import json
 import wave
+from asyncio import Event as AsyncEvent
+from asyncio import to_thread
 from io import BytesIO
+from threading import Event
 
 from fastapi.testclient import TestClient
 
@@ -45,7 +48,7 @@ def test_narration_uses_completed_answer_and_valid_board_targets(tmp_path):
         app.state.voice = voice
         sid = client.post("/api/sessions", json={"title": "Audio and board"}).json()["id"]
         with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
-            ws.send_json({"type": "turn", "text": "Объясни внимание", "voice": "ru", "audio_flow": True})
+            ws.send_json({"type": "turn", "text": "Добавь на доску прямоугольник", "voice": "ru"})
             events = []
             while (event := ws.receive_json())["type"] != "done":
                 events.append(event)
@@ -88,6 +91,8 @@ class StubModel:
 
     async def complete(self, messages, tools, on_text, *, response_schema=None, thinking=False, max_tokens=None):
         if response_schema:
+            if "format" in response_schema.get("properties", {}):
+                return {"role": "assistant", "content": '{"format":"text"}'}
             self.narration_input = json.loads(messages[-1]["content"])["answer"]
             if self.segments is None:
                 raise ValueError("malformed narration")
@@ -170,4 +175,100 @@ def test_narration_failure_preserves_text_and_muted_turn_does_not_request_narrat
         snapshot = client.get(f"/api/sessions/{sid}").json()
         assert [msg["content"] for msg in snapshot["messages"] if msg["role"] == "assistant"] == [
             model.written_answer, model.written_answer,
+        ]
+
+
+def test_followup_speaks_before_generation_finishes_and_stays_in_model_context(tmp_path):
+    first_phrase = "Веса показывают, на какой источник информации смотреть внимательнее."
+    second_phrase = "После нормировки их сумма равна единице."
+    allow_finish = Event()
+
+    class DialogueModel(StubModel):
+        async def complete(self, messages, tools, on_text, **kwargs):
+            schema = kwargs.get("response_schema")
+            if schema and "format" in schema.get("properties", {}):
+                return {"role": "assistant", "content": '{"format":"voice"}'}
+            question = messages[-1]["content"]
+            if question == "А почему веса важны?":
+                assert any(item["content"] == self.written_answer for item in messages)
+                assert not tools
+                on_text(first_phrase + " ")
+                assert await to_thread(allow_finish.wait, 5), "speech did not start during generation"
+                on_text(second_phrase)
+                return {"role": "assistant", "content": f"{first_phrase} {second_phrase}"}
+            if question == "Напиши, чему равна сумма.":
+                assert any(second_phrase in item["content"] for item in messages[:-1])
+            return await super().complete(messages, tools, on_text, **kwargs)
+
+    app = create_app(Settings(data_dir=tmp_path))
+    with TestClient(app) as client:
+        app.state.model = DialogueModel()
+        app.state.voice = StubVoice()
+        sid = client.post("/api/sessions", json={"title": "Voice follow-up"}).json()["id"]
+        endpoint = f"/api/sessions/{sid}"
+        with client.websocket_connect(endpoint + "/live") as ws:
+            ws.send_json({"type": "turn", "text": "Напиши, что такое веса."})
+            while (event := ws.receive_json())["type"] != "done":
+                assert event["type"] != "error", event
+            ws.send_json({"type": "turn", "text": "А почему веса важны?", "voice": "ru"})
+            chunks = 0
+            while (event := ws.receive_json())["type"] != "done":
+                assert event["type"] not in {"error", "voice_error", "delta", "board", "speech_delta"}, event
+                if event["type"] == "user":
+                    assert event["voice_only"] is True
+                if event["type"] == "audio":
+                    chunks += 1
+                    allow_finish.set()
+            assert chunks == 2
+            ws.send_json({"type": "turn", "text": "Напиши, чему равна сумма."})
+            while (event := ws.receive_json())["type"] != "done":
+                assert event["type"] != "error", event
+        snapshot = client.get(endpoint).json()
+        assert snapshot["board"]["revision"] == 0
+        assert [msg["content"] for msg in snapshot["messages"] if msg["role"] == "assistant"] == [
+            DialogueModel.written_answer, DialogueModel.written_answer,
+        ]
+
+
+def test_microphone_interrupts_spoken_generation_and_starts_a_fresh_turn(tmp_path):
+    interrupted = Event()
+    first_question = "Ответь голосом, зачем нужны веса?"
+
+    class InterruptibleModel(StubModel):
+        next_context: list[dict]
+
+        async def complete(self, messages, tools, on_text, **kwargs):
+            if messages[-1]["content"] == first_question:
+                on_text("Веса помогают выбрать наиболее полезные части входа. ")
+                try:
+                    await AsyncEvent().wait()
+                finally:
+                    interrupted.set()
+            self.next_context = messages[:-1]
+            return await super().complete(messages, tools, on_text, **kwargs)
+
+    class MicrophoneVoice(StubVoice):
+        def transcribe(self, _audio, _language):
+            return "Напиши, чему равна их сумма."
+
+    app = create_app(Settings(data_dir=tmp_path))
+    with TestClient(app) as client:
+        app.state.model = InterruptibleModel()
+        app.state.voice = MicrophoneVoice()
+        sid = client.post("/api/sessions", json={"title": "Interrupt a spoken reply"}).json()["id"]
+        with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
+            ws.send_json({"type": "turn", "text": first_question, "voice": "ru",
+                          "request_id": "initial"})
+            while (event := ws.receive_json())["type"] != "audio":
+                assert event["type"] not in {"done", "error"}, event
+            ws.send_json({"type": "audio_start"})
+            ws.send_bytes(b"\x00\x00" * 320)
+            ws.send_json({"type": "audio_end", "request_id": "next"})
+            while (event := ws.receive_json())["type"] != "done":
+                assert event["type"] != "error" and event.get("turn") == "next", event
+            assert event["turn"] == "next" and interrupted.is_set()
+        assert any(message["content"] == first_question for message in app.state.model.next_context)
+        snapshot = client.get(f"/api/sessions/{sid}").json()
+        assert [message["content"] for message in snapshot["messages"] if message["role"] == "user"] == [
+            first_question, "Напиши, чему равна их сумма.",
         ]

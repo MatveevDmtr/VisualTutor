@@ -6,6 +6,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from visual_tutor.agent import TurnContext, build_graph
 from visual_tutor.board import Board
 from visual_tutor.diagram import requests_diagram
+from visual_tutor.dialogue import choose_format
 from visual_tutor.store import Store
 
 
@@ -16,6 +17,27 @@ def test_diagram_route_distinguishes_new_schematics_from_board_edits():
     assert not requests_diagram("Измени схему на доске")
     assert not requests_diagram("Объясни эту схему")
     assert not requests_diagram("Не рисуй схему, объясни словами")
+
+
+async def test_format_selection_keeps_explicit_requests_and_supports_automatic_diagrams():
+    class FormatModel:
+        answer = "diagram"
+        calls = 0
+
+        async def complete(self, messages, *_args, **_kwargs):
+            self.calls += 1
+            assert "question" in json.loads(messages[-1]["content"])
+            return {"content": json.dumps({"format": self.answer})}
+
+    model = FormatModel()
+    assert await choose_format(model, "Напиши определение", [], "chat", True) == "text"
+    assert await choose_format(model, "Нарисуй график синуса", [], "chat", True) == "board"
+    assert model.calls == 0
+    assert await choose_format(model, "Как устроен энкодер и декодер U-Net?", [], "chat", True) == "diagram"
+    assert await choose_format(model, "Объясни без рисунка", [], "chat", True) == "text"
+    model.answer = "voice"
+    assert await choose_format(model, "А зачем нужны веса?", [], "chat", False) == "text"
+    assert await choose_format(model, "А зачем нужны веса?", [], "chat", True, detailed=True) == "text"
 
 
 class Model:
