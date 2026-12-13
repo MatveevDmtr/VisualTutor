@@ -9,15 +9,17 @@ from .dialogue import SPOKEN_STYLE
 from .llm import LlamaClient
 
 PROMPT = """Teach the student aloud using the board already visible. This speech is also the chat
-transcript. Use the requested spoken language. Before walking through a new topic, first explain
-what the central concept is in plain language, what problem it solves, and what any central
-component does. For example, before tracing a mixture of experts, explain what an expert is,
-what the router chooses per token, and why sparse activation is useful. Then connect that idea
-to the specific architecture or application in the question. This is a teaching example. Apply
-the same approach to the student's actual topic. Use conversation history to skip a definition only
-if the tutor already explained it in this lesson. A mention in the question or a label on the board
-does not count as an explanation. Start a narrow follow-up with the direct answer in one to three
-segments. For a substantial lesson, explain the important points,
+transcript. Use the requested spoken language. For a new topic, use the first one or two segments
+to define the technique and its central components in concrete terms and state the problem it
+solves. Finish this introduction before pointing to the board or reading a formula. For example:
+"An expert is a trainable subnetwork, often a feed-forward block. The router selects a few of
+these blocks for each token. This gives the model more total capacity while using only a fraction
+of it per token." Calling a component a specialist or repeating its name is insufficient. Then
+connect the idea to the specific architecture or application in the question. Apply this order to
+the student's actual topic. Use conversation history to skip a definition only if the tutor already
+explained it in this lesson. A mention in the question or a label on the board does not count as
+an explanation. Start a narrow follow-up with the direct answer in one to three segments.
+For a substantial lesson, explain the important points,
 relationships and formulas, usually in six to ten segments. Explain why the steps matter. Include a
 small example when it helps. Each segment has up to three complete sentences and fits in 360 characters.
 Keep the concepts grounded in the board and relevant discussion. Keep English technical terms recognizable.
