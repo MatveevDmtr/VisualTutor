@@ -130,6 +130,7 @@ NODE_STYLES = {
 }
 EDGE_STYLES = {
     "flow": PALETTE["slate"],
+    "reverse": PALETTE["blue"],
     "skip": PALETTE["green"],
     "feedback": PALETTE["violet"],
     "conditioning": PALETTE["blue"],
@@ -209,14 +210,16 @@ class Diagram(BaseModel):
                 y=top + ROW_STEP * rows[i] + (96 - height) / 2,
                 width=width, height=height, style=PALETTE[node.tone] if node.tone else NODE_STYLES[shape],
             ))
-        connectors = [
-            Element(
+        connectors = []
+        for i, edge in enumerate(links.values()):
+            role = edge.kind
+            if role == "flow" and self.nodes[edge.source].column > self.nodes[edge.target].column:
+                role = "reverse"
+            connectors.append(Element(
                 id=f"{prefix}-edge-{i}", kind="connector", label=edge.label, latex=edge.latex,
                 source=nodes[edge.source].id, target=nodes[edge.target].id,
-                edge_role=edge.kind, style=EDGE_STYLES[edge.kind],
-            )
-            for i, edge in enumerate(links.values())
-        ]
+                edge_role=role, style=EDGE_STYLES[role],
+            ))
         notes = {}
         for note in self.notes:
             if note.node >= len(nodes) or note.node in notes:

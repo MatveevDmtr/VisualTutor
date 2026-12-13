@@ -104,8 +104,10 @@ function Formula({ latex, display = false }: { latex: string; display?: boolean 
   const html = useMemo(() => {
     const raw = latex.trim();
     // Preserve LaTeX row endings while correcting double-escaped commands in generated JSON.
-    const source = raw.replace(/(?<!\\)\\\\\\\\(?!\\)/g, "\\\\")
-      .replace(/(?<!\\)\\\\(?=(?:[A-Za-z]{2,}\{|left\b|right\b|top\b|cdot\b|times\b|sqrt\b|partial\b))/g, "\\");
+    const commands = /\\{1,2}begin\{/.test(raw)
+      ? /(?<!\\)\\\\(?=(?:[A-Za-z]{2,}\{|left\b|right\b|top\b|cdot\b|times\b|sqrt\b|partial\b|mid\b))/g
+      : /(?<!\\)\\\\(?=[A-Za-z]{2,}\b)/g;
+    const source = raw.replace(/(?<!\\)\\\\\\\\(?!\\)/g, "\\\\").replace(commands, "\\");
     const delimited = source.match(/^\$\$([\s\S]+)\$\$$|^\$([^$]+)\$$|^\\\(([\s\S]+)\\\)$|^\\\[([\s\S]+)\\\]$/);
     const math = delimited?.slice(1).find(Boolean) ?? source;
     const options = {
@@ -135,6 +137,12 @@ function Formula({ latex, display = false }: { latex: string; display?: boolean 
   </span>;
 }
 
+const BOARD_MATH = /(\$[^$\n]+\$|\\\([^\n]*?\\\)|(?<![\p{L}\p{N}_])(?:[A-Za-z]\([^()\n]*?[_^][^()\n]*?\)|[A-Za-z][_^](?:\{[^{}\n]+\}|[A-Za-z0-9]+))(?![\p{L}\p{N}_]))/u;
+
+function BoardText({ text }: { text: string }) {
+  return <>{text.split(BOARD_MATH).map((part, i) => i % 2 ? <Formula key={i} latex={part}/> : part)}</>;
+}
+
 function Connector({ el, from, to, elements, focused }: {
   el: Element; from: Element; to: Element; elements: Scene["elements"]; focused: boolean;
 }) {
@@ -150,20 +158,21 @@ function Connector({ el, from, to, elements, focused }: {
   const y1 = horizontal ? cy : cy + start * dy;
   const y2 = horizontal ? ty : ty - end * dy;
   const middle = (x1 + x2) / 2;
+  const returning = el.edge_role === "feedback" || el.edge_role === "reverse";
   let path = horizontal ? `M${x1},${y1} C${middle},${y1} ${middle},${y2} ${x2},${y2}` : `M${x1},${y1} L${x2},${y2}`;
   let labelY = (y1 + y2) / 2;
-  if (horizontal && (Math.abs(x2 - x1) > 230 || el.edge_role === "feedback" || el.edge_role === "skip")) {
+  if (horizontal && (Math.abs(x2 - x1) > 230 || returning || el.edge_role === "skip")) {
     const obstacles = Object.values(elements).filter(item => item.visible && item.kind !== "group" && !isConnector(item)
       && item.kind !== "lesson_point" && item.kind !== "equation"
       && item.id !== from.id && item.id !== to.id
       && item.x + item.width > Math.min(x1, x2) && item.x < Math.max(x1, x2));
-    if (el.edge_role === "feedback" || el.edge_role === "skip"
+    if (returning || el.edge_role === "skip"
         || obstacles.some(item => item.y + item.height >= Math.min(y1, y2) && item.y <= Math.max(y1, y2))) {
       const above = Math.min(from.y, to.y, ...obstacles.map(item => item.y)) - 26;
       const below = Math.max(from.y + from.height, to.y + to.height,
         ...obstacles.map(item => item.y + item.height)) + 24;
       const distance = (y: number) => Math.abs(y - y1) + Math.abs(y - y2);
-      labelY = el.edge_role === "feedback" ? below : (distance(above) < distance(below) ? above : below);
+      labelY = returning ? below : (distance(above) < distance(below) ? above : below);
       const bend = Math.min(74, Math.abs(x2 - x1) / 2) * sign;
       path = `M${x1},${y1} C${x1+bend/2},${y1} ${x1+bend/2},${labelY} ${x1+bend},${labelY}`
         + ` L${x2-bend},${labelY} C${x2-bend/2},${labelY} ${x2-bend/2},${y2} ${x2},${y2}`;
@@ -172,7 +181,7 @@ function Connector({ el, from, to, elements, focused }: {
   const captionHeight = el.latex ? (el.label ? 50 : 36) : 28;
   const captionWidth = horizontal ? Math.min(190, Math.max(76, Math.abs(x2 - x1) - 8)) : 138;
   const captionX = horizontal ? middle - captionWidth / 2 : middle + 10;
-  const captionY = el.edge_role === "feedback" && horizontal ? labelY + 5
+  const captionY = returning && horizontal ? labelY + 5
     : labelY - (horizontal ? captionHeight + 4 : captionHeight / 2);
   const dashed = el.edge_role === "skip" || el.edge_role === "feedback" || el.edge_role === "conditioning";
   return <g data-object={el.id} data-kind={el.kind} data-edge-role={el.edge_role ?? undefined}>
@@ -181,7 +190,7 @@ function Connector({ el, from, to, elements, focused }: {
       strokeDasharray={dashed ? (el.edge_role === "conditioning" ? "3 5" : "7 5") : undefined}/>
     {(el.label || el.latex) && <foreignObject x={captionX} y={captionY} width={captionWidth} height={captionHeight}>
       <div className="edge-caption" style={el.edge_role ? {backgroundColor:el.style.fill} : undefined}>
-        {el.label && <span>{el.label}</span>}
+        {el.label && <span><BoardText text={el.label}/></span>}
         {el.latex && <Formula latex={el.latex}/>}
       </div>
     </foreignObject>}
@@ -205,18 +214,18 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
     shape=<foreignObject width={el.width} height={el.height}>
       <div className={el.label && el.latex ? "board-equation formula-panel" : "board-equation"}
         style={el.label && el.latex ? {background:el.style.fill,borderColor:el.style.stroke} : undefined}>
-        {el.latex && el.label && <span>{el.label}</span>}
+        {el.latex && el.label && <span className="formula-panel-title"><BoardText text={el.label}/></span>}
         <Formula latex={el.latex || el.label} display={!!(el.label && el.latex)}/>
       </div>
     </foreignObject>;
   } else if (el.kind === "lesson_title" || el.kind === "lesson_point") {
     shape=<foreignObject width={el.width} height={el.height}>
       {el.kind === "lesson_title"
-        ? <div className="lesson-board-title">{el.label}{el.latex && <Formula latex={el.latex}/>}</div>
+        ? <div className="lesson-board-title"><span><BoardText text={el.label}/></span>{el.latex && <Formula latex={el.latex}/>}</div>
         : <div className="lesson-board-point">
             <span className="lesson-point-number">{el.number ?? "•"}</span>
             <div className="lesson-point-content">
-              {el.label && <div>{el.label}</div>}
+              {el.label && <div><BoardText text={el.label}/></div>}
               {el.latex && <Formula latex={el.latex}/>}
             </div>
           </div>}
@@ -225,12 +234,12 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
     shape=<>
       <rect width={el.width} height={el.height} rx={17} {...opts} fillOpacity={.64} strokeOpacity={.55}/>
       <foreignObject x={14} y={7} width={Math.max(1, el.width - 28)} height={30}>
-        <div className="board-group-label"><span>{el.label}</span>{el.latex && <Formula latex={el.latex}/>}</div>
+        <div className="board-group-label"><span><BoardText text={el.label}/></span>{el.latex && <Formula latex={el.latex}/>}</div>
       </foreignObject>
     </>;
   } else if (["text","legend","annotation"].includes(el.kind)) {
     shape=<foreignObject width={el.width} height={el.height}>
-      <div className={`board-label ${el.kind}`}>{el.label && <span>{el.label}</span>}
+      <div className={`board-label ${el.kind}`}>{el.label && <span><BoardText text={el.label}/></span>}
         {el.latex && <Formula latex={el.latex}/>}
       </div>
     </foreignObject>;
@@ -263,7 +272,7 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
         : <rect width={el.width} height={el.height} rx={el.kind==="pill" ? el.height/2 : 11} {...opts}/>}
       <foreignObject width={el.width} height={el.height}>
         <div className="object-label">
-          {(el.label || el.kind==="image") && <span>{el.label || "Изображение"}</span>}
+          {(el.label || el.kind==="image") && <span><BoardText text={el.label || "Изображение"}/></span>}
           {el.latex && <Formula latex={el.latex}/>}
         </div>
       </foreignObject>

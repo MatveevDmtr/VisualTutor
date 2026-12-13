@@ -13,10 +13,10 @@ from langgraph.runtime import Runtime
 from pydantic import BaseModel, Field
 
 from .board import Board, BoardAction
-from .diagram import refers_to_board
+from .diagram import refers_to_board, requests_diagram
 from .dialogue import DIRECT_SPEECH_PROMPT, ResponseFormat, choose_format
 from .embedding import Embeddings
-from .lesson import BOARD_PLAN_PROMPT, LessonPlan
+from .lesson import BOARD_PLAN_PROMPT, IllustratedLessonPlan, LessonPlan
 from .llm import LlamaClient
 from .narration import narrate
 from .store import Store
@@ -221,13 +221,14 @@ def build_graph(saver):
         }
         if state["lesson_source"]:
             data["source_notes"] = state["lesson_source"][:5000]
+        schema = IllustratedLessonPlan if requests_diagram(state["text"]) else LessonPlan
         try:
             result = await ctx.model.complete(
                 [{"role": "system", "content": BOARD_PLAN_PROMPT},
                  {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-                [], lambda _: None, thinking=False, response_schema=LessonPlan.model_json_schema(), max_tokens=3600,
+                [], lambda _: None, thinking=False, response_schema=schema.model_json_schema(), max_tokens=3600,
             )
-            plan = LessonPlan.model_validate_json(result["content"])
+            plan = schema.model_validate_json(result["content"])
             ctx.board = ctx.apply(plan.action(ctx.board, can_continue=state["diagram_contextual"]))
         except (httpx.HTTPError, ValueError) as exc:
             LOG.warning("Board lesson could not be added (%s)", type(exc).__name__)

@@ -43,6 +43,8 @@ def test_board_first_lesson_transcribes_the_exact_spoken_segments(tmp_path):
         async def complete(self, messages, tools, on_text, *, response_schema=None, **kwargs):
             fields = (response_schema or {}).get("properties", {})
             if "points" in fields:
+                if fields["diagram"].get("$ref") != "#/$defs/Diagram":
+                    raise ValueError("An explicit diagram request must require a diagram in the model schema")
                 return {"content": json.dumps({
                     "title": "Оценки внимания", "page_mode": "new",
                     "points": [{"text": "Сравниваем запрос и ключ", "latex": "QK^T"}],

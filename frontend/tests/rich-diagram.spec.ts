@@ -25,7 +25,7 @@ test("render a technical figure with distinct paths and formulas throughout", as
         latex:"\\frac{\\partial L}{\\partial A_{ij}}", edge_role:"feedback"},
       {id:"scale", kind:"annotation", label:"Масштабируем оценки", latex:"\\\\frac{QK^{\\\\mathsf T}}{\\\\sqrt{d_k}}",
         x:626, y:313, width:182, height:55},
-      {id:"equation", kind:"equation", label:"Веса внимания",
+      {id:"equation", kind:"equation", label:"Веса A_{ij} и переход q(x_{t-1}|x_t)",
         latex:"\\begin{aligned}A &= \\operatorname{softmax}(S)\\\\Y &= AV\\end{aligned}",
         x:48, y:585, width:700, height:110},
     ]}});
@@ -40,12 +40,13 @@ test("render a technical figure with distinct paths and formulas throughout", as
     await expect(scene.locator('[data-object="output"] .symbolic-matrix line')).toHaveCount(5);
     await expect(scene.locator('[data-kind="tensor"] rect')).toHaveCount(2);
     await expect(scene.locator('[data-kind="neural_network_layer"] rect')).toHaveCount(4);
-    for (const id of ["q","q-proj","scale","stage","feedback","equation","output"]) {
+    for (const id of ["q","q-proj","scale","stage","feedback","output"]) {
       await expect(scene.locator('[data-object="' + id + '"] .katex')).toBeVisible();
     }
     await expect(scene.locator(".katex-error")).toHaveCount(0);
     await expect(scene.locator('[data-object="scale"] .mfrac')).toBeVisible();
     await expect(scene.locator('[data-object="equation"] .mtable')).toBeVisible();
+    await expect(scene.locator('[data-object="equation"] .formula-panel-title .katex')).toHaveCount(2);
     const arrows = await scene.locator('[data-object$="-proj"] path[marker-end]').evaluateAll(paths =>
       paths.map(path => path.getAttribute("d")));
     expect(new Set(arrows).size).toBe(3);

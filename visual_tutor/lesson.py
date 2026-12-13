@@ -16,6 +16,8 @@ for the title, labels and notes, preserving familiar technical names. Do not wri
 Give the page a specific, short title. Write one key idea per point, usually three to five points.
 Each point has a short takeaway or step and only the formula needed to understand it. Use valid
 KaTeX-compatible LaTeX without delimiters. Use an empty string when a point needs no formula.
+Keep each expression within its field's length limit. Prefer a short equation with named
+intermediate terms over expanding a long derivation. Never cut a LaTeX command or group.
 Check that each note says exactly what its own formula does. Keep variables and their roles
 consistent throughout the page. Name only operands used at that step, and place scaling,
 normalization or other later operations in their own point if they change the expression.
@@ -34,8 +36,9 @@ learned encoding/decoding, matrix for a symbolic matrix or similarity map, tenso
 map, layer for a learned block, pill for input/output, rectangle for other operations.
 Use consistent tones for related quantities or streams. Blue, green, amber, violet and slate
 are available. Give competing streams different tones only if it helps distinguish their roles.
-Edges may be flow, skip, feedback or conditioning. Use skip for a real bypass, feedback for a
-return or training signal, and conditioning for an external input that controls a step.
+Edges may be flow, reverse, skip, feedback or conditioning. Use reverse for the opposite transition
+in a forward/reverse process, skip for a real bypass, feedback for a training signal, and conditioning
+for an external input that controls a step.
 Place compact state symbols or operations in the node latex, transformation factors and
 conditional distributions on the edge latex, and an important long equation in diagram.formula
 below the diagram. If the student asks to show a standalone equation, populate diagram.formula.
@@ -93,7 +96,8 @@ class LessonPlan(BaseModel):
             point.model_copy(update={"latex": ""}) if panel and point.latex == panel.latex else point
             for point in self.points
         ]
-        gap = 102 if not panel and any(el.edge_role == "feedback" for el in diagram_elements) else 32
+        has_return = any(el.edge_role in ("reverse", "feedback") for el in diagram_elements)
+        gap = 102 if has_return and not panel else 32
         point_y = max(shift, bottom(diagram_elements) + gap)
         columns = 2 if len(points) >= 4 and all(len(point.latex) <= 72 for point in points) else 1
         width = 420 if columns == 2 else 858
@@ -116,6 +120,10 @@ class LessonPlan(BaseModel):
             point_y += height + 17
         return BoardAction(op="add" if continuing else "new", expected_revision=board.revision,
                            elements=[heading, *diagram_elements, *cards])
+
+
+class IllustratedLessonPlan(LessonPlan):
+    diagram: Diagram
 
 
 def bottom(elements: list[Element]) -> float:

@@ -33,7 +33,7 @@ Kind = Literal[
     "lesson_point",
 ]
 SimulationKind = Literal["sine", "quadratic", "gradient_descent", "pendulum"]
-EdgeRole = Literal["flow", "skip", "feedback", "conditioning"]
+EdgeRole = Literal["flow", "reverse", "skip", "feedback", "conditioning"]
 
 
 class BoardError(ValueError):

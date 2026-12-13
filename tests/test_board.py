@@ -100,6 +100,7 @@ def test_technical_diagram_preserves_roles_lanes_and_formula_panel():
         "edges": [
             {"source": 0, "target": 2, "kind": "flow", "latex": "Q"},
             {"source": 1, "target": 2, "kind": "flow", "latex": "K"},
+            {"source": 2, "target": 0, "latex": r"q(x_{t-1}\mid x_t)"},
             {"source": 2, "target": 1, "kind": "feedback", "latex": r"\nabla_K L"},
         ],
         "sections": [{"title": "Проекции", "from_column": 0, "to_column": 0, "latex": "Q,K"}],
@@ -114,6 +115,8 @@ def test_technical_diagram_preserves_roles_lanes_and_formula_panel():
     assert next(e for e in elements if e.kind == "equation").width > 500
     feedback = next(e for e in elements if e.kind == "connector" and e.edge_role == "feedback")
     assert (feedback.source, feedback.target) == (scores.id, keys.id)
+    reverse = next(e for e in elements if e.kind == "connector" and e.edge_role == "reverse")
+    assert (reverse.source, reverse.target) == (scores.id, queries.id)
 
 
 def test_lesson_places_a_long_formula_in_a_separate_panel():

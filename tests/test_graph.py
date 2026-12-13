@@ -202,6 +202,12 @@ async def test_requested_article_diagram_uses_retrieved_source(tmp_path):
                 assert "ORION-742" in json.loads(messages[-1]["content"])["source_notes"]
                 return {"content": json.dumps({
                     "title": "Article outline", "points": [{"text": "ORION-742 [Article, p. 2]", "latex": ""}],
+                    "diagram": {
+                        "nodes": [{"label": "ORION-742", "column": 0, "latex": ""},
+                                  {"label": "Source", "column": 1, "latex": ""}],
+                        "edges": [{"source": 0, "target": 1, "latex": ""}],
+                        "notes": [], "sections": [],
+                    },
                 })}
             if "segments" in fields:
                 return {"content": '{"segments":[{"text":"The identifier is on page two.","focus":"A"}]}'}
