@@ -1,5 +1,7 @@
 export type Session = { id: string; title: string };
-export type Message = { role: "user" | "assistant"; content: string; board_page?: number; transcript?: boolean };
+export type Message = {
+  role: "user" | "assistant"; content: string; board_page?: number; transcript?: boolean; pending?: boolean;
+};
 export type Evidence = { concept: string; score: number; feedback: string; evidence: string };
 export type DocumentItem = { id: string; title: string; chunks: number };
 export type Element = {
@@ -18,6 +20,7 @@ export type Event = {
   type: string; turn?: string; text?: string; message?: string; board?: Board;
   voice_only?: boolean;
   transcript?: boolean;
+  replay?: boolean;
   wav?: string; duration_ms?: number;
   cues?: { start_ms: number; focus: string | null }[];
   focus?: string | null;

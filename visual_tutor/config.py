@@ -2,7 +2,7 @@ import ipaddress
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +19,20 @@ class Settings(BaseSettings):
     tts_ru: Path | None = None
     tts_en: Path | None = None
     silero_url: str | None = None
+    langfuse_base_url: str = Field("https://cloud.langfuse.com", validation_alias="LANGFUSE_BASE_URL")
+    langfuse_public_key: SecretStr = Field(SecretStr(""), validation_alias="LANGFUSE_PUBLIC_KEY")
+    langfuse_secret_key: SecretStr = Field(SecretStr(""), validation_alias="LANGFUSE_SECRET_KEY")
+    langfuse_environment: str | None = Field(None, validation_alias="LANGFUSE_TRACING_ENVIRONMENT")
+    langfuse_capture_text: bool = False
+
+    @field_validator("langfuse_base_url")
+    @classmethod
+    def langfuse_endpoint(cls, value: str) -> str:
+        url = urlsplit(value)
+        if (url.scheme not in ("http", "https") or not url.hostname
+                or url.username or url.password or url.query or url.fragment):
+            raise ValueError("provide the HTTP(S) Langfuse base URL without credentials")
+        return value.rstrip("/")
 
     @field_validator("silero_url")
     @classmethod

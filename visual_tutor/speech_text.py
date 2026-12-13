@@ -19,6 +19,7 @@ NUMBER = re.compile(r"\b(\d+)[.,](\d+)\b")
 INTEGER = re.compile(r"(?<!\w)([-−]?)([0-9]+)(?!\w)")
 TOKEN_INFLECTION = re.compile(r"\bтокен(?:ами|ах|ам|ов|ом|а|у|е|ы)?\b", re.IGNORECASE)
 INITIALISM = re.compile(r"\b([A-Z]{2,})(?:[-‑–]?(\d+))?\b")
+STANDALONE_LETTER = re.compile(r"(?<![\w'’])[A-Z](?!\w|['’][A-Za-z])")
 MATH_ENVIRONMENT = re.compile(
     r"\\(?:begin|end)\s*\{(?:align(?:ed|at)?|gather(?:ed)?|split|equation|"
     r"multline|(?:[pbBvV]?matrix)|cases)\*?\}"
@@ -194,7 +195,7 @@ RUSSIAN_LETTERS = dict(
         strict=True,
     )
 )
-MATH_LETTERS = RUSSIAN_LETTERS | {"g": "джи", "i": "ай"}
+MATH_LETTERS = RUSSIAN_LETTERS | {"g": "джи", "i": "ай", "A": "эй", "K": "кэй", "O": "оу"}
 GLOSSARY = {
     "self-attention": "сэлф-атте́ншн",
     "cross-attention": "кросс-атте́ншн",
@@ -410,8 +411,8 @@ class _Math:
             return ""
         if NUMBER.fullmatch(token):
             return NUMBER.sub(lambda match: _decimal(match, self.english), token)
-        if not self.english and len(token) == 1 and token.casefold() in RUSSIAN_LETTERS:
-            return MATH_LETTERS[token.casefold()]
+        if not self.english and len(token) == 1:
+            return MATH_LETTERS.get(token, MATH_LETTERS.get(token.lower(), token))
         return token
 
 
@@ -449,12 +450,13 @@ def normalize(text: str, language: str = "ru", *, preserve_english: bool = False
         text = TOKEN_INFLECTION.sub(lambda match: match[0][:2] + "\u0301" + match[0][2:], text)
         if not preserve_english:
             text = WORDS.sub(lambda match: TERM_PRONUNCIATION[match[0].casefold()], text)
-        text = re.sub(r"\b[QKV]\b", lambda match: RUSSIAN_LETTERS[match[0].lower()], text)
     if english or not preserve_english:
         text = INITIALISM.sub(lambda match: _spell_initialism(match, english), text)
     if not english:
         text = INTEGER.sub(lambda match: ("минус " if match[1] else "") + _russian_integer(match[2]), text)
     text = " ".join(re.sub(r"[#`$*_{}|\[\]\\]", " ", text).split())
+    if not english:
+        text = STANDALONE_LETTER.sub(lambda match: MATH_LETTERS.get(match[0], MATH_LETTERS[match[0].lower()]), text)
     return re.sub(r"\s+([,.!?;:])", r"\1", text)
 
 

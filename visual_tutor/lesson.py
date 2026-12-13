@@ -46,12 +46,21 @@ Verify every edge against its actual endpoints. For a conditional transition fro
 b, the arrow points from a to b, and its distribution is labelled p(b given a and optional
 conditioning). If a formula belongs to the reverse transition, put it on the reverse arrow.
 Keep prior, exact posterior, and learned approximation distinct when a lesson includes them.
-Use notes for brief explanations near a node. Keep labels short and unnumbered,
-plain text only. When a symbol alone labels a node, leave its text label empty and fill latex.
+Use notes for brief explanations near a node. Give blocks short, meaningful, unnumbered labels
+in plain language. Put the symbol or operation in latex and its name or role in label, such as
+"Attention weights" plus A or "Query projection (learned)" plus W_Q. Keep those fields distinct.
+If the plain label already names an operation and there is no additional notation, leave latex
+empty. Prefer a meaningful label over copying a mathematical expression into both fields.
+When comparing methods, show where each input comes from and distinguish learned parameters
+from values computed from the inputs. Label roles by what flows where instead of using an
+unqualified "source" or "target". Use the same notation when the methods share a computation.
 Use KaTeX math such as fractions, transposes, hats, matrices and aligned expressions. Keep plain
 text out of math except inside \text. Keep math out of plain labels and use no dollar delimiters.
 For attention, show Q and K feeding the scaled comparison, softmax producing the weights, and V
-bypassing the comparison to meet those weights at the output. For a process with forward and
+bypassing the comparison to meet those weights at the output. For self-attention all three
+projections read the same sequence. For cross-attention, queries come from the stream receiving
+context, while keys and values come from the stream supplying it. In encoder–decoder attention,
+these are decoder states and encoder states, respectively. For a process with forward and
 reverse transitions, use state circles and label the opposite paths separately. These are layout
 examples. Use the student's topic and its own symbols. Use empty arrays for unused notes and
 sections. Use a new page for a distinct board, and continue only when the student asks to extend it."""

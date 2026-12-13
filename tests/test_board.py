@@ -119,6 +119,26 @@ def test_technical_diagram_preserves_roles_lanes_and_formula_panel():
     assert (reverse.source, reverse.target) == (scores.id, queries.id)
 
 
+def test_diagram_uses_short_explanatory_notes_when_nodes_repeat_their_symbols():
+    diagram = Diagram.model_validate({
+        "nodes": [
+            {"label": "W_Q", "latex": r"\mathrm{W}_{Q}", "column": 0, "shape": "matrix"},
+            {"label": "Запросы", "latex": "Q", "column": 1, "shape": "tensor"},
+            {"label": "A", "latex": "A", "column": 2, "shape": "matrix"},
+        ],
+        "edges": [
+            {"source": 0, "target": 1, "latex": ""},
+            {"source": 1, "target": 2, "latex": ""},
+        ],
+        "notes": [{"node": 2, "text": "Карта внимания", "latex": ""}],
+        "sections": [],
+    })
+    elements = diagram.action(Board()).elements
+    labels = [(el.label, el.latex) for el in elements if "-node-" in el.id]
+    assert labels == [("", r"\mathrm{W}_{Q}"), ("Запросы", "Q"), ("Карта внимания", "A")]
+    assert all(el.kind != "annotation" for el in elements)
+
+
 def test_lesson_places_a_long_formula_in_a_separate_panel():
     formula = r"q(x_{t-1}\mid x_t,x_0)=\frac{q(x_t\mid x_{t-1})q(x_{t-1}\mid x_0)}{q(x_t\mid x_0)}"
     plan = LessonPlan.model_validate({

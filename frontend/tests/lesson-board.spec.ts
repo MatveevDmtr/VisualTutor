@@ -5,7 +5,7 @@ test("save selected languages and show a transcript with numbered notes and time
   expect(lesson.status()).toBe(201);
   const {id} = await lesson.json();
   const path = "/api/sessions/" + id;
-  const transcript = "В первом пункте сравниваем запрос с ключом.\n\nЗатем смотрим на блок нормировки.";
+  const transcript = "В первом пункте сравниваем x_t с \\(x_{t-1}\\).\n\nЗатем смотрим на блок нормировки.";
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   try {
@@ -13,9 +13,13 @@ test("save selected languages and show a transcript with numbered notes and time
       {id:"heading", kind:"lesson_title", label:"Порядок вычислений", x:48, y:28, width:858, height:58},
       {id:"operation", kind:"rectangle", label:"Нормировка", x:48, y:120, width:182, height:80},
       {id:"note", kind:"lesson_point", number:1,
-        label:"Распределение q(x_{t-1} | x_t, x_0) и модель p_\\theta(x). Оценка \\[\\hat{x}_0\\].",
-        latex:"QK^{\\mathsf T}",
-        x:48, y:244, width:858, height:109},
+        label:"Распределение q(x_{t-1} | x_t, x_0) и модель p_\\theta(x). Оценка \\[\\hat{x}_0\\]. "
+          + "Механика внимания: масштабированное произведение и нормализация по строкам",
+        latex:"A=\\operatorname{softmax}\\left(\\dfrac{QK^{\\mathsf T}}{\\sqrt{d_k}}\\right)",
+        x:48, y:244, width:420, height:109},
+      {id:"neighbor", kind:"lesson_point", number:2, label:"Взвешенная сумма", latex:"Y=AV",
+        x:486, y:244, width:420, height:109},
+      {id:"after", kind:"lesson_point", number:3, label:"Обновлённые токены", x:48, y:370, width:420, height:90},
     ]}});
     expect(result.ok()).toBeTruthy();
     const board = await result.json();
@@ -70,7 +74,9 @@ test("save selected languages and show a transcript with numbered notes and time
     const input = page.getByRole("textbox", {name:"Сообщение преподавателю"});
     await input.fill("Объясни attention");
     await input.press("Enter");
-    await expect(page.locator(".message .transcript")).toHaveText(transcript);
+    const message = page.locator(".message .transcript");
+    await expect(message.locator(".katex annotation")).toHaveText(["x_t", "x_{t-1}"]);
+    await expect(message.getByText("Затем смотрим на блок нормировки.", {exact:true})).toBeVisible();
     expect(selected).toEqual(["ru", "en"]);
     const note = page.locator('[data-object="note"]');
     await expect(note.locator(".lesson-point-number")).toHaveText("1");
@@ -78,6 +84,17 @@ test("save selected languages and show a transcript with numbered notes and time
     await expect(note.locator(".katex-error")).toHaveCount(0);
     await expect(note.locator(".lesson-point-content")).toContainText("Распределение");
     await expect(note.locator(".lesson-point-content")).toContainText("и модель");
+    const bounds = () => page.evaluate(() => {
+      const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+      const card = box('[data-object="note"] .lesson-board-point');
+      const formula = box('[data-object="note"] .lesson-point-content > .board-formula');
+      const neighbor = box('[data-object="neighbor"] .lesson-board-point');
+      const next = box('[data-object="after"] .lesson-board-point');
+      return formula.bottom <= card.bottom - 4 && Math.abs(card.bottom - neighbor.bottom) < 1
+        && next.top >= card.bottom + 4;
+    });
+    await expect.poll(bounds).toBe(true);
+    await expect(note.locator("foreignObject")).not.toHaveAttribute("height", "109");
     await expect(page.locator('[data-object="operation"] .lesson-point-number')).toHaveCount(0);
     const focus = page.locator("[data-narration-focus]");
     await page.evaluate("window.setClipTime(0.4)");
@@ -88,6 +105,7 @@ test("save selected languages and show a transcript with numbered notes and time
     await page.getByRole("button", {name:"Остановить ответ"}).click();
     await expect(focus).toHaveCount(0);
     await page.setViewportSize({width:400, height:850});
+    await expect.poll(bounds).toBe(true);
     const scrollable = page.locator(".board-scroll");
     await expect.poll(() => scrollable.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
     await page.getByText("Языки и звук", {exact:true}).click();

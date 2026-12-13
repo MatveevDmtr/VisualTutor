@@ -1,16 +1,24 @@
 import json
 from collections.abc import Callable
+from contextlib import nullcontext
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
+from .telemetry import Telemetry
+
 
 class LlamaClient:
-    def __init__(self, http: httpx.AsyncClient, base_url: str, model: str, key: str = ""):
+    def __init__(
+        self, http: httpx.AsyncClient, base_url: str, model: str, key: str = "", *,
+        telemetry: Telemetry | None = None,
+    ):
         self.http = http
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
+        self.telemetry = telemetry
 
     async def models(self) -> list[str]:
         response = await self.http.get(f"{self.base_url}/models", headers=self.headers)
@@ -42,6 +50,18 @@ class LlamaClient:
             payload["max_tokens"] = 2400
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        stage = (response_schema or {}).get("title")
+        name = f"llama.{stage}" if stage else "llama.generate"
+        observation = self.telemetry.span(
+            name, as_type="generation", model=self.model.replace("\\", "/").rsplit("/", 1)[-1],
+            model_parameters={"thinking": thinking, "max_tokens": payload["max_tokens"]},
+        ) if self.telemetry else nullcontext()
+        with observation as generation:
+            if generation is not None:
+                payload["stream_options"] = {"include_usage": True}
+            return await self._stream(payload, on_text, generation)
+
+    async def _stream(self, payload: dict, on_text: Callable[[str], Any], generation) -> dict:
         chunks = []
         calls: dict[int, dict] = {}
         ended = False
@@ -64,10 +84,22 @@ class LlamaClient:
                         frame = json.loads(event)
                         if "error" in frame:
                             raise ValueError("model server reported a generation error")
+                        if generation is not None and frame.get("usage"):
+                            usage = {
+                                target: frame["usage"][source]
+                                for source, target in (
+                                    ("prompt_tokens", "input"), ("completion_tokens", "output"),
+                                    ("total_tokens", "total"),
+                                )
+                                if type(frame["usage"].get(source)) is int
+                            }
+                            generation.update(usage_details=usage)
                         for choice in frame.get("choices", []):
                             delta = choice.get("delta", {})
                             content = delta.get("content")
                             if content:
+                                if generation is not None and not chunks:
+                                    generation.update(completion_start_time=datetime.now(UTC))
                                 chunks.append(content)
                                 on_text(content)
                             for part in delta.get("tool_calls", []):

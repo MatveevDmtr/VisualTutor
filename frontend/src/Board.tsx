@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import katex from "katex";
 import "katex/dist/katex.min.css";
 import type { Board as Scene, Element } from "./types";
@@ -150,6 +150,84 @@ function BoardText({ text }: { text: string }) {
   return <>{text.split(BOARD_MATH).map((part, i) => i % 2 ? <Formula key={i} latex={part}/> : part)}</>;
 }
 
+function notationKey(text: string) {
+  return text.trim().replace(/^\\[([]|\\[)\]]$/g, "")
+    .replace(/\\(?:mathrm|mathsf|mathbf|mathit|operatorname|text|left|right)\b/g, "")
+    .replace(/[\s{}$]/g, "");
+}
+
+function caption(el: Element) {
+  return el.latex && notationKey(el.label) === notationKey(el.latex) ? "" : el.label;
+}
+
+function ShapeLabel({el, label}: {el: Element; label: string}) {
+  const frame = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  // Inscribed rectangles keep the caption clear of curved and slanted outlines.
+  const ellipse = el.kind === "circle" || el.kind === "graph_node";
+  const width = el.width * (ellipse ? .76 : el.kind === "diamond" ? .56 : 1);
+  const height = el.height * (ellipse ? .6 : el.kind === "diamond" ? .36 : 1);
+  useLayoutEffect(() => {
+    const outer = frame.current!, inner = content.current!;
+    const fit = () => {
+      const style = getComputedStyle(outer);
+      const available = outer.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+      inner.style.fontSize = "";
+      if (inner.offsetHeight <= available) return;
+      let min = 0, max = parseFloat(style.fontSize);
+      while (max - min > .5) {
+        const candidate = (min + max) / 2;
+        inner.style.fontSize = `${candidate}px`;
+        if (inner.offsetHeight <= available) min = candidate;
+        else max = candidate;
+      }
+      inner.style.fontSize = `${min}px`;
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(outer);
+    observer.observe(inner);
+    fit();
+    return () => observer.disconnect();
+  }, [label, el.latex]);
+  return <foreignObject x={(el.width - width)/2} y={(el.height - height)/2} width={width} height={height}>
+    <div className="object-label" ref={frame}>
+      <div className="object-label-content" ref={content}>
+        {label && <span><BoardText text={label}/></span>}
+        {el.latex && <Formula latex={el.latex}/>}
+      </div>
+    </div>
+  </foreignObject>;
+}
+
+type MeasureCard = (id: string, height: number) => void;
+
+function LessonPointCard({el, measure}: {el: Element; measure: MeasureCard}) {
+  const body = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const content = body.current!;
+    const frame = content.parentElement!;
+    const readHeight = () => {
+      const style = getComputedStyle(frame);
+      const space = [style.paddingTop, style.paddingBottom, style.borderTopWidth, style.borderBottomWidth]
+        .reduce((sum, size) => sum + parseFloat(size), 0);
+      measure(el.id, content.offsetHeight + Math.ceil(space) + 2);
+    };
+    const observer = new ResizeObserver(readHeight);
+    observer.observe(content);
+    readHeight();
+    return () => observer.disconnect();
+  }, [el.id, measure]);
+  return <div className="lesson-board-point">
+    <div ref={body} className="lesson-point-body">
+      <span className="lesson-point-number">{el.number ?? "•"}</span>
+      <div className="lesson-point-content">
+        {caption(el) && <div><BoardText text={caption(el)}/></div>}
+        {el.latex && <Formula latex={el.latex}/>}
+      </div>
+    </div>
+  </div>;
+}
+
 function Connector({ el, from, to, elements, focused }: {
   el: Element; from: Element; to: Element; elements: Scene["elements"]; focused: boolean;
 }) {
@@ -197,14 +275,16 @@ function Connector({ el, from, to, elements, focused }: {
       strokeDasharray={dashed ? (el.edge_role === "conditioning" ? "3 5" : "7 5") : undefined}/>
     {(el.label || el.latex) && <foreignObject x={captionX} y={captionY} width={captionWidth} height={captionHeight}>
       <div className="edge-caption" style={el.edge_role ? {backgroundColor:el.style.fill} : undefined}>
-        {el.label && <span><BoardText text={el.label}/></span>}
+        {caption(el) && <span><BoardText text={caption(el)}/></span>}
         {el.latex && <Formula latex={el.latex}/>}
       </div>
     </foreignObject>}
   </g>;
 }
 
-function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["elements"]; focused: boolean }) {
+function ObjectNode({el, elements, focused, measure}: {
+  el: Element; elements: Scene["elements"]; focused: boolean; measure: MeasureCard;
+}) {
   if (!el.visible) return null;
   if (isConnector(el)) {
     const from = el.source ? elements[el.source] : null, to = el.target ? elements[el.target] : null;
@@ -212,6 +292,7 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
     return <Connector el={el} from={from} to={to} elements={elements} focused={focused}/>;
   }
   let shape;
+  const label = caption(el);
   const opts = { fill: el.style.fill, stroke: el.style.stroke, strokeWidth: 1.8 };
   if (el.simulation === "pendulum") shape = <Pendulum el={el}/>;
   else if (["function_plot","scatter_plot","coordinate_system"].includes(el.kind)) shape=<Plot el={el}/>;
@@ -222,33 +303,26 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
     shape=<foreignObject width={el.width} height={el.height}>
       <div className={panel ? "board-equation formula-panel" : "board-equation"}
         style={panel ? {background:el.style.fill,borderColor:el.style.stroke} : undefined}>
-        {panel && el.label.trim() !== el.latex?.trim()
-          && <span className="formula-panel-title"><BoardText text={el.label}/></span>}
+        {panel && label && <span className="formula-panel-title"><BoardText text={label}/></span>}
         <Formula latex={el.latex || el.label} display={panel}/>
       </div>
     </foreignObject>;
   } else if (el.kind === "lesson_title" || el.kind === "lesson_point") {
     shape=<foreignObject width={el.width} height={el.height}>
       {el.kind === "lesson_title"
-        ? <div className="lesson-board-title"><span><BoardText text={el.label}/></span>{el.latex && <Formula latex={el.latex}/>}</div>
-        : <div className="lesson-board-point">
-            <span className="lesson-point-number">{el.number ?? "•"}</span>
-            <div className="lesson-point-content">
-              {el.label && <div><BoardText text={el.label}/></div>}
-              {el.latex && <Formula latex={el.latex}/>}
-            </div>
-          </div>}
+        ? <div className="lesson-board-title"><span><BoardText text={label}/></span>{el.latex && <Formula latex={el.latex}/>}</div>
+        : <LessonPointCard el={el} measure={measure}/>}
     </foreignObject>;
   } else if (el.kind === "group") {
     shape=<>
       <rect width={el.width} height={el.height} rx={17} {...opts} fillOpacity={.64} strokeOpacity={.55}/>
       <foreignObject x={14} y={7} width={Math.max(1, el.width - 28)} height={30}>
-        <div className="board-group-label"><span><BoardText text={el.label}/></span>{el.latex && <Formula latex={el.latex}/>}</div>
+        <div className="board-group-label">{label && <span><BoardText text={label}/></span>}{el.latex && <Formula latex={el.latex}/>}</div>
       </foreignObject>
     </>;
   } else if (["text","legend","annotation"].includes(el.kind)) {
     shape=<foreignObject width={el.width} height={el.height}>
-      <div className={`board-label ${el.kind}`}>{el.label && <span><BoardText text={el.label}/></span>}
+      <div className={`board-label ${el.kind}`}>{label && <span><BoardText text={label}/></span>}
         {el.latex && <Formula latex={el.latex}/>}
       </div>
     </foreignObject>;
@@ -279,12 +353,8 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
               width={el.width*.105} height={el.height*.52} rx={3} {...opts}/>)}
           </g>
         : <rect width={el.width} height={el.height} rx={el.kind==="pill" ? el.height/2 : 11} {...opts}/>}
-      <foreignObject width={el.width} height={el.height}>
-        <div className="object-label">
-          {(el.label || el.kind==="image") && <span><BoardText text={el.label || "Изображение"}/></span>}
-          {el.latex && <Formula latex={el.latex}/>}
-        </div>
-      </foreignObject>
+      {(label || el.latex || el.kind === "image") &&
+        <ShapeLabel el={el} label={label || (el.kind === "image" ? "Изображение" : "")}/>}
     </>;
   }
   return <g transform={`translate(${el.x} ${el.y})`} data-object={el.id} data-kind={el.kind}>
@@ -298,11 +368,37 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
   </g>;
 }
 
+function fitLessonRows(elements: Scene["elements"], heights: Record<string, number>): Scene["elements"] {
+  const rows = new Map<number, {height: number; fitted: number}>();
+  const entries = Object.values(elements);
+  for (const el of entries) {
+    if (!el.visible || el.kind !== "lesson_point") continue;
+    const row = rows.get(el.y) ?? {height: 0, fitted: 0};
+    row.height = Math.max(row.height, el.height);
+    row.fitted = Math.max(row.fitted, el.height, heights[el.id] ?? 0);
+    rows.set(el.y, row);
+  }
+  const growing = [...rows].filter(([, row]) => row.fitted > row.height);
+  if (!growing.length) return elements;
+
+  return Object.fromEntries(entries.map(el => {
+    const height = el.visible && el.kind === "lesson_point" ? rows.get(el.y)!.fitted : el.height;
+    const shift = growing.reduce((sum, [top, row]) =>
+      top + row.height <= el.y ? sum + row.fitted - row.height : sum, 0);
+    return [el.id, height === el.height && !shift ? el : {...el, height, y:el.y + shift}];
+  }));
+}
+
 export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: {
   board: Scene; focus: string | null; scale: number; add: () => void; disabled: boolean;
   onParameter: (el: Element, key: string, value: number) => void;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
+  const [cardHeights, setCardHeights] = useState<Record<string, number>>({});
+  const measure: MeasureCard = useCallback((id, height) => {
+    setCardHeights(old => old[id] === height ? old : {...old, [id]:height});
+  }, []);
+  const elements = useMemo(() => fitLessonRows(board.elements, cardHeights), [board.elements, cardHeights]);
   useEffect(() => {
     const container = viewport.current;
     const mark = container?.querySelector("[data-narration-focus]");
@@ -315,9 +411,9 @@ export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: 
       left: horizontal ? (target.left + target.right - bounds.left - bounds.right) / 2 : 0,
       top: vertical ? (target.top + target.bottom - bounds.top - bounds.bottom) / 2 : 0,
     });
-  }, [focus, board.revision, scale]);
-  const entries = Object.values(board.elements);
-  const sim = entries.find(el=>el.simulation);
+  }, [focus, elements, scale]);
+  const entries = Object.values(elements);
+  const sim = Object.values(board.elements).find(el=>el.simulation);
   const shapes = entries.filter(el=>el.visible && !isConnector(el));
   const minX = Math.min(0, ...shapes.map(el=>el.x - 24));
   const minY = Math.min(0, ...shapes.map(el=>el.y - 79));
@@ -335,7 +431,7 @@ export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: 
         </marker></defs>
         {[...entries.filter(e=>e.kind==="group"), ...entries.filter(isConnector),
           ...entries.filter(e=>e.kind!=="group" && !isConnector(e))].map(el => (
-          <ObjectNode key={el.id} el={el} elements={board.elements} focused={el.id === focus}/>
+          <ObjectNode key={el.id} el={el} elements={elements} focused={el.id === focus} measure={measure}/>
         ))}
       </svg> : <div className="empty-board">
         <div className="empty-orbit" aria-hidden="true">

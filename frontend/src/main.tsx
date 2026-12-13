@@ -61,6 +61,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [focus, setFocus] = useState<string | null>(null);
+  const [replayPage, setReplayPage] = useState<number | null>(null);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [notice, setNotice] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -70,7 +71,8 @@ function App() {
   const queuedAudio = useRef<Event[]>([]);
   const activeTurn = useRef<string | null>(null);
   const micSetup = useRef<object | null>(null);
-  const microphone = useRef(toggleRecording);
+  const shortcutHeld = useRef(false);
+  const microphone = useRef({start: startShortcutRecording, end: endShortcutRecording});
   const record = useRef<{ ctx: AudioContext; stream: MediaStream; node: AudioWorkletNode }|null>(null);
   const threadEnd = useRef<HTMLDivElement>(null);
   const preferences = useRef({ speed, volume });
@@ -81,7 +83,7 @@ function App() {
 
   preferences.current = { speed, volume };
   current.current = sid;
-  microphone.current = toggleRecording;
+  microphone.current = {start: startShortcutRecording, end: endShortcutRecording};
 
   const selectSession = (id: string) => {
     setSid(id);
@@ -125,10 +127,11 @@ function App() {
     setPlaying(false);
     setAudioBlocked(false);
     setFocus(null);
+    setReplayPage(null);
   }
 
   function enableAudio() {
-    if (!voice || player.current) return;
+    if (player.current) return;
     // Reuse the element allowed to play during the user's interaction.
     const element = new Audio(SILENT_WAV);
     player.current = element;
@@ -211,6 +214,7 @@ function App() {
   }
 
   function disconnectMic() {
+    shortcutHeld.current = false;
     micSetup.current = null;
     setMicPending(false);
     if (!record.current) return;
@@ -256,7 +260,7 @@ function App() {
       channel.onclose = () => {
         if (!closed) {
           activeTurn.current = null;
-          setBusy(false); disconnectMic();
+          setBusy(false); silence(); disconnectMic();
           setStatus("Связь прервана");
           timer = setTimeout(() => { if (!closed) connect(); }, 1400);
         }
@@ -270,7 +274,7 @@ function App() {
         if (e.type === "user" && e.text) {
           setMessages(old => {
             const updated: Message[] = [...old, {role:"user", content:e.text!}];
-            if (!e.voice_only) updated.push({role:"assistant", content:"", transcript:e.transcript});
+            if (!e.voice_only) updated.push({role:"assistant", content:"", transcript:e.transcript, pending:true});
             return updated;
           });
           if (e.voice_only) setStatus("Готовлю голосовой ответ");
@@ -294,7 +298,7 @@ function App() {
         if (e.type === "cancelled" || e.type === "done" || e.type === "error") {
           if (e.type === "error") { activeTurn.current = null; silence(); }
           setBusy(false); setStatus("Готов к уроку");
-          void refresh(sid).catch(report);
+          if (!e.replay || e.type === "error") void refresh(sid).catch(report);
         }
         if (e.type === "error" || e.type === "voice_error" || e.type === "board_error") {
           setNotice(e.message ?? "Ошибка ответа");
@@ -318,10 +322,20 @@ function App() {
       if (event.defaultPrevented || event.repeat || event.isComposing || event.code !== "KeyM" ||
           !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
-      microphone.current();
+      microphone.current.start();
     }
+    function releaseShortcut(event: KeyboardEvent) {
+      if (event.code === "KeyM" || (event.key === "Alt" && !event.altKey)) microphone.current.end();
+    }
+    const releaseOnBlur = () => microphone.current.end();
     window.addEventListener("keydown", handleShortcut);
-    return () => window.removeEventListener("keydown", handleShortcut);
+    window.addEventListener("keyup", releaseShortcut);
+    window.addEventListener("blur", releaseOnBlur);
+    return () => {
+      window.removeEventListener("keydown", handleShortcut);
+      window.removeEventListener("keyup", releaseShortcut);
+      window.removeEventListener("blur", releaseOnBlur);
+    };
   }, []);
 
   function send(text: string, selectedMode = mode) {
@@ -330,13 +344,14 @@ function App() {
       setNotice("Соединение устанавливается. Повторите отправку."); return;
     }
     if (busy || audio.current) stop();
-    enableAudio();
+    if (voice) enableAudio();
     const request_id = crypto.randomUUID();
     if (!signal({type:"turn", request_id, text:text.trim(), mode:selectedMode, voice:voice||null, thinking, languages})) {
       setNotice("Соединение устанавливается. Повторите отправку."); return;
     }
     activeTurn.current = request_id;
     boardNavigation.current++;
+    setReplayPage(null);
     setArchive(null);
     setInput(""); setBusy(true); setNotice(""); setTab("dialog");
   }
@@ -344,6 +359,21 @@ function App() {
   function stop() {
     activeTurn.current = null; silence(); disconnectMic();
     signal({type:"cancel"}); setBusy(false);
+  }
+
+  function replay(message: Message, message_index: number) {
+    if (busy || record.current || micSetup.current) return;
+    if (ws.current?.readyState !== WebSocket.OPEN) {
+      setNotice("Соединение устанавливается. Повторите озвучку."); return;
+    }
+    if (audio.current) stop();
+    enableAudio();
+    const request_id = crypto.randomUUID();
+    if (!signal({type:"replay", request_id, message_index, content:message.content})) return;
+    activeTurn.current = request_id;
+    setBusy(true); setNotice("");
+    setReplayPage(message.board_page ?? null);
+    if (message.board_page !== undefined) void showBoardPage(message.board_page);
   }
 
   function endRecording() {
@@ -375,14 +405,28 @@ function App() {
     }
   }
 
-  async function startRecording() {
+  function startShortcutRecording() {
+    if (!current.current || !health?.input || shortcutHeld.current) return;
+    setTab("dialog");
+    if (record.current || micSetup.current) shortcutHeld.current = true;
+    else void startRecording(true);
+  }
+
+  function endShortcutRecording() {
+    if (!shortcutHeld.current) return;
+    if (record.current) endRecording();
+    else disconnectMic();
+  }
+
+  async function startRecording(hold = false) {
     if (!health?.input || record.current || micSetup.current) return;
     setNotice("");
     if (!navigator.mediaDevices?.getUserMedia) {
       setNotice("Микрофон доступен при открытии локального адреса или HTTPS."); return;
     }
     if (busy || audio.current) stop();
-    enableAudio();
+    shortcutHeld.current = hold;
+    if (voice) enableAudio();
     let ctx: AudioContext | undefined, stream: MediaStream | undefined;
     const id = current.current;
     const setup = {};
@@ -392,6 +436,10 @@ function App() {
       stream = await navigator.mediaDevices.getUserMedia({
         audio:{channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true},
       });
+      if (micSetup.current !== setup || current.current !== id) {
+        stream.getTracks().forEach(track=>track.stop());
+        return;
+      }
       ctx = new AudioContext();
       await ctx.audioWorklet.addModule("/capture.js");
       await ctx.resume();
@@ -415,7 +463,7 @@ function App() {
         const chunk = new Int16Array(data as ArrayBuffer);
         socket.send(data);
         samples += chunk.length;
-        if (autoStop) {
+        if (autoStop && !shortcutHeld.current) {
           const rms = Math.sqrt(chunk.reduce((acc,n)=>acc+(n/32768)**2,0)/chunk.length);
           if (rms > 0.021) { heard = true; quiet = 0; }
           else if (heard) quiet += chunk.length;
@@ -430,7 +478,7 @@ function App() {
       stream?.getTracks().forEach(track=>track.stop());
       void ctx?.close().catch(()=>undefined);
       if (micSetup.current === setup) {
-        if (record.current && record.current.ctx === ctx) disconnectMic();
+        disconnectMic();
         report(err);
       }
     } finally {
@@ -562,7 +610,8 @@ function App() {
             </div>
           </header>
           <div className="board-area">
-            <Whiteboard key={pageNumber} board={shownBoard} focus={focus} scale={zoom}
+            <Whiteboard key={pageNumber} board={shownBoard}
+              focus={replayPage === null || replayPage === pageNumber ? focus : null} scale={zoom}
               disabled={!sid||!!archive||busy||playing} onParameter={parameter}
               add={()=>void patchBoard({op:"add",expected_revision:board.revision,elements:[{
                 id:"sine-"+crypto.randomUUID(),kind:"function_plot",label:"Синусоида",x:130,y:110,width:650,height:330,
@@ -598,11 +647,14 @@ function App() {
                 <div className={`message ${msg.role}`} key={i}>
                   <span>{msg.role==="user" ? "Вы" : msg.transcript ? "Транскрипт Tutor" : "Visual Tutor"}</span>
                   {msg.role === "assistant"
-                    ? <>{msg.transcript
-                      ? <p className="transcript">{msg.content || (busy ? "…" : "")}</p>
-                      : <Answer text={msg.content || (busy ? "…" : "")}/>}
-                      {msg.board_page && <button className="answer-board" disabled={busy||playing||recording}
-                        onClick={()=>void showBoardPage(msg.board_page!)}>Доска {msg.board_page}</button>}
+                    ? <><Answer text={msg.content || (busy ? "…" : "")} transcript={msg.transcript}/>
+                      <div className="answer-actions">
+                        {msg.transcript && msg.content.trim() && !msg.pending &&
+                          <button className="answer-board" type="button" disabled={busy||recording||micPending}
+                            onClick={()=>replay(msg,i)}>Озвучить</button>}
+                        {msg.board_page && <button className="answer-board" disabled={busy||playing||recording}
+                          onClick={()=>void showBoardPage(msg.board_page!)}>Доска {msg.board_page}</button>}
+                      </div>
                     </>
                     : <p>{msg.content}</p>}
                 </div>
@@ -627,7 +679,8 @@ function App() {
                 onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send(input);}}}/>
               <div className="composer-buttons">
                 <button type="button" className={recording?"recording":"outline"} disabled={!health?.input||micPending}
-                  onClick={toggleRecording} aria-keyshortcuts="Alt+M" title={health?.input?"Alt+M":"Локальная STT-модель не настроена"}>
+                  onClick={toggleRecording} aria-keyshortcuts="Alt+M"
+                  title={health?.input?"Удерживайте Alt+M для записи, отпустите для отправки":"Локальная STT-модель не настроена"}>
                   {recording?"■ Завершить запись":micPending?"Подключаю микрофон…":"♩ Микрофон"} <kbd>Alt+M</kbd>
                 </button>
                 <button type="button" className="ghost" onClick={stop} aria-label="Остановить ответ">■</button>

@@ -144,6 +144,13 @@ LAYER_LABEL = re.compile(
     r"layer|convolution\w*|encoder|decoder|pooling)\b",
     re.IGNORECASE,
 )
+MATH_LABEL_COMMAND = re.compile(r"\\(?:mathrm|mathsf|mathbf|mathit|operatorname|text|left|right)\b")
+MATH_LABEL_SPACING = re.compile(r"[\s{}$]")
+
+
+def notation_key(text: str) -> str:
+    text = text.strip().removeprefix(r"\(").removesuffix(r"\)").removeprefix(r"\[").removesuffix(r"\]")
+    return MATH_LABEL_SPACING.sub("", MATH_LABEL_COMMAND.sub("", text))
 
 
 class Diagram(BaseModel):
@@ -191,21 +198,33 @@ class Diagram(BaseModel):
         )
         columns = sorted({node.column for node in self.nodes})
         rows = self.rows(columns)
+        captions = {
+            note.node: note.text for note in self.notes if not note.latex and len(note.text) <= 42
+        }
+        used_captions = set()
         nodes: list[Element] = []
         for i, node in enumerate(self.nodes):
+            label = node.label
+            symbol = notation_key(node.latex)
+            if symbol and notation_key(label) in ("", symbol):
+                label = captions.get(i, "")
+                if label and notation_key(label) != symbol:
+                    used_captions.add(i)
+                else:
+                    label = ""
             shape = node.shape
             if shape in ("auto", "rectangle"):
-                if TENSOR_LABEL.search(node.label):
+                if TENSOR_LABEL.search(label):
                     shape = "tensor"
-                elif LAYER_LABEL.search(node.label):
+                elif LAYER_LABEL.search(label):
                     shape = "layer"
             if shape == "auto":
                 shape = "pill" if node.column in (columns[0], columns[-1]) else "rectangle"
             height = 96 if shape in ("circle", "diamond", "matrix", "encoder", "decoder") else 84
-            width = 96 if shape == "circle" and len(node.label) < 18 and len(node.latex) <= 24 else NODE_WIDTH
+            width = 96 if shape == "circle" and len(label) < 18 and len(node.latex) <= 24 else NODE_WIDTH
             nodes.append(Element(
                 id=f"{prefix}-node-{i}", kind="neural_network_layer" if shape == "layer" else shape,
-                label=node.label, latex=node.latex,
+                label=label, latex=node.latex,
                 x=48 + COLUMN_STEP * columns.index(node.column) + (NODE_WIDTH - width) / 2,
                 y=top + ROW_STEP * rows[i] + (96 - height) / 2,
                 width=width, height=height, style=PALETTE[node.tone] if node.tone else NODE_STYLES[shape],
@@ -222,7 +241,9 @@ class Diagram(BaseModel):
             ))
         notes = {}
         for note in self.notes:
-            if note.node >= len(nodes) or note.node in notes:
+            if note.node >= len(nodes) or note.node in notes or (
+                note.node in used_captions and not note.latex and note.text == captions[note.node]
+            ):
                 continue
             anchor = nodes[note.node]
             notes[note.node] = Element(

@@ -28,6 +28,7 @@ from .documents import MAX_DOCUMENT_BYTES, extract
 from .embedding import Embeddings
 from .llm import LlamaClient
 from .store import Store
+from .telemetry import Telemetry
 from .voice import (
     LANGUAGES,
     MAX_PCM,
@@ -48,14 +49,22 @@ class Title(BaseModel):
     title: str = Field(min_length=1, max_length=120)
 
 
-class Turn(BaseModel):
+class LiveRequest(BaseModel):
+    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class Turn(LiveRequest):
     text: str = Field(default="", max_length=12000)
     mode: Literal["chat", "lesson", "article", "demo", "quiz"] = "chat"
     thinking: bool = False
     voice: str | None = Field(default=None, max_length=40)
     language: Language | None = None
     languages: tuple[Language, ...] = Field(default=LANGUAGES, min_length=1, max_length=len(LANGUAGES))
-    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class Replay(LiveRequest):
+    message_index: int = Field(ge=0, lt=160)
+    content: str = Field(min_length=1, max_length=30_000)
 
 
 def origin_allowed(origin: str | None, host: str | None) -> bool:
@@ -88,8 +97,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await saver.setup()
             app.state.saver = saver
             app.state.graph = build_graph(saver)
-            app.state.model = LlamaClient(http, cfg.llama_url, cfg.model, cfg.api_key)
-            yield
+            telemetry = app.state.telemetry = Telemetry(cfg)
+            app.state.model = LlamaClient(http, cfg.llama_url, cfg.model, cfg.api_key, telemetry=telemetry)
+            try:
+                yield
+            finally:
+                await telemetry.close()
 
     app = FastAPI(title="Visual Tutor", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"])
@@ -132,14 +145,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def create(data: Title):
         return app.state.store.create(data.title.strip() or "Новый урок")
 
+    async def visible_history(sid: str) -> list[dict]:
+        snapshot = await app.state.graph.aget_state(graph_config(sid))
+        return [message for message in snapshot.values.get("history", []) if not message.get("spoken_only")]
+
     @app.get("/api/sessions/{sid}")
     async def session_detail(sid: str):
         store = app.state.store
         board = store.board(sid)
-        snapshot = await app.state.graph.aget_state(graph_config(sid))
         return {
             "board": board.model_dump(),
-            "messages": [message for message in snapshot.values.get("history", []) if not message.get("spoken_only")],
+            "messages": [
+                {key: value for key, value in message.items() if key not in ("speech_language", "speech_segments")}
+                for message in await visible_history(sid)
+            ],
             "documents": store.documents(sid),
             "knowledge": store.knowledge(sid),
         }
@@ -231,6 +250,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await ws.close(code=1008)
             return
         await ws.accept()
+        telemetry = app.state.telemetry
         task = None
         pcm = bytearray()
         recording = False
@@ -253,23 +273,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             task = None
             release()
 
-        async def run(request: Turn, audio: bytes | None):
+        async def run(request: Turn | Replay, audio: bytes | None):
+            if isinstance(request, Turn):
+                name = "tutor.turn"
+                metadata = {"mode": request.mode, "thinking": request.thinking, "voice_input": audio is not None}
+            else:
+                name = "tutor.replay"
+                metadata = {}
+            with telemetry.span(name, session=sid, as_type="agent", metadata=metadata) as trace:
+                await run_request(request, audio, trace)
+
+        async def run_request(request: Turn | Replay, audio: bytes | None, trace):
             turn_id, now = request.request_id or uuid4().hex, time.monotonic()
             voice = app.state.voice
             voice_name = None
             first_delta = None
             first_audio = None
             speech_tail = ""
-            text = request.text.strip()
+            replay = isinstance(request, Replay)
             recognizing = audio is not None
+            transcript = [] if trace is not None and cfg.langfuse_capture_text else None
 
             async def render_phrase(phrase: str) -> bytes:
-                for _ in range(2):
-                    try:
-                        wav = await asyncio.to_thread(voice.synthesize, phrase, voice_name)
-                        return narration_pcm(wav)
-                    except (ValueError, RuntimeError, ImportError, OSError, EOFError, WaveError) as exc:
-                        error = exc
+                with telemetry.span("voice.synthesize", metadata={"language": voice_name}) as span:
+                    for _ in range(2):
+                        try:
+                            wav = await asyncio.to_thread(voice.synthesize, phrase, voice_name)
+                            fragment = narration_pcm(wav)
+                            if span is not None:
+                                span.update(metadata={"duration_ms": round(len(fragment) * 500 / NARRATION_RATE)})
+                            return fragment
+                        except (ValueError, RuntimeError, ImportError, OSError, EOFError, WaveError) as exc:
+                            error = exc
+                    if span is not None:
+                        span.update(level="ERROR", status_message=type(error).__name__)
                 LOG.warning("Local TTS failed (%s)", type(error).__name__)
                 message = "Не удалось озвучить один из фрагментов. Транскрипт доступен в диалоге."
                 await send({"type": "voice_error", "turn": turn_id, "message": message})
@@ -315,12 +352,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 nonlocal first_delta
                 if first_delta is None:
                     first_delta = time.monotonic() - now
+                if transcript is not None:
+                    transcript.append(text)
                 await send({"type": "delta", "turn": turn_id, "text": text})
 
             def apply(action):
-                return store.board_action(sid, action, uuid4().hex)
+                with telemetry.span("board.update", as_type="tool", metadata={"operation": action.op}):
+                    return store.board_action(sid, action, uuid4().hex)
+
+            async def done():
+                metrics = {
+                    "total_s": round(time.monotonic() - now, 3),
+                    "first_text_s": first_delta,
+                    "first_audio_s": first_audio,
+                }
+                if trace is not None:
+                    trace.update(metadata={key: value for key, value in metrics.items() if value is not None})
+                    if transcript:
+                        trace.update(output="".join(transcript))
+                await send({
+                    "type": "done", "turn": turn_id, "replay": replay,
+                    "metrics": metrics,
+                })
 
             try:
+                if isinstance(request, Replay):
+                    history = await visible_history(sid)
+                    message = history[request.message_index] if request.message_index < len(history) else {}
+                    if (message.get("role") != "assistant" or not message.get("transcript")
+                            or message.get("content") != request.content):
+                        await send({
+                            "type": "error", "turn": turn_id, "replay": True,
+                            "message": "Транскрипт больше недоступен. Обновите урок.",
+                        })
+                        return
+                    language = message.get("speech_language") or text_language(message["content"], LANGUAGES)
+                    voice_name = select_voice("auto", language, voice.describe()["voices"])
+                    if not voice_name:
+                        await send({
+                            "type": "error", "turn": turn_id, "replay": True,
+                            "message": "Голос для языка этого транскрипта недоступен.",
+                        })
+                        return
+                    await send({"type": "status", "turn": turn_id, "text": "Готовлю повторную озвучку"})
+                    async with asyncio.timeout(270):
+                        if narration := message.get("speech_segments"):
+                            await play_narration(narration)
+                        else:
+                            phrases, tail = split_spoken_phrases(message["content"])
+                            for phrase in [*phrases, tail]:
+                                await play_phrase(phrase)
+                    await done()
+                    return
+                text = request.text.strip()
                 await send(
                     {
                         "type": "status",
@@ -332,7 +416,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if request.language in languages:
                     languages = (request.language,)
                 if audio is not None:
-                    text, language = await asyncio.to_thread(voice.recognize, audio, languages)
+                    with telemetry.span("voice.recognize"):
+                        text, language = await asyncio.to_thread(voice.recognize, audio, languages)
                 else:
                     language = text_language(text, languages)
                 if not text:
@@ -343,13 +428,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                     await send({"type": "error", "turn": turn_id, "message": message})
                     return
+                if trace is not None:
+                    trace.update(metadata={"language": language})
+                    if transcript is not None:
+                        trace.update(input=text)
                 recognizing = False
                 voice_name = select_voice(request.voice, language, voice.describe()["voices"])
                 if request.voice and not voice_name:
                     await send({"type": "voice_error", "turn": turn_id,
                                 "message": "Голос для языка реплики недоступен. Ответ появится в транскрипте."})
                 initial_board = store.board(sid)
-                ctx = TurnContext(sid, app.state.model, store, initial_board, apply, app.state.embeddings)
+                ctx = TurnContext(sid, app.state.model, store, initial_board, apply, app.state.embeddings, telemetry)
                 config = graph_config(sid)
                 with tracing_context(enabled=False):
                     async with asyncio.timeout(270):
@@ -374,20 +463,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 if voice_name:
                                     await play_narration(narration)
                             else:
+                                if trace is not None and kind == "board_error":
+                                    trace.update(level="WARNING", status_message="BoardPlanningFailed")
                                 await send(event | {"turn": turn_id})
                     if voice_name and speech_tail:
                         await play_phrase(speech_tail)
-                await send(
-                    {
-                        "type": "done",
-                        "turn": turn_id,
-                        "metrics": {
-                            "total_s": round(time.monotonic() - now, 3),
-                            "first_text_s": first_delta,
-                            "first_audio_s": first_audio,
-                        },
-                    }
-                )
+                await done()
             except (WebSocketDisconnect, asyncio.CancelledError):
                 raise
             except (
@@ -399,7 +480,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 OSError,
                 RuntimeError,
             ) as exc:
-                if recognizing:
+                if trace is not None:
+                    trace.update(level="ERROR", status_message=type(exc).__name__)
+                if replay:
+                    message = "Не удалось завершить повторную озвучку. Попробуйте ещё раз."
+                elif recognizing:
                     message = "Не удалось распознать речь. Проверьте микрофон и повторите."
                 elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
                     message = "Локальная модель не успела ответить. Попробуйте сократить запрос."
@@ -415,6 +500,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     {
                         "type": "error",
                         "turn": turn_id,
+                        "replay": replay,
                         "message": message,
                     }
                 )
@@ -450,11 +536,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await stop()
                         recording = True
                         pcm.clear()
-                    elif kind in ("turn", "audio_end"):
+                    elif kind in ("turn", "audio_end", "replay"):
                         if sid in app.state.active or (task and not task.done()):
                             await send({"type": "error", "message": "Реплика уже выполняется"})
                             continue
-                        data = Turn.model_validate(event)
+                        data = Replay.model_validate(event) if kind == "replay" else Turn.model_validate(event)
                         if kind == "audio_end":
                             if not recording:
                                 continue

@@ -8,7 +8,7 @@ from threading import Event
 
 from fastapi.testclient import TestClient
 
-from visual_tutor.app import create_app
+from visual_tutor.app import create_app, graph_config
 from visual_tutor.config import Settings
 from visual_tutor.voice import pcm_wav
 
@@ -37,6 +37,9 @@ def test_session_document_and_origin(tmp_path):
 
 
 def test_board_first_lesson_transcribes_the_exact_spoken_segments(tmp_path):
+    introduction = "Внимание помогает токену собрать контекст из других токенов."
+    inputs = "На входе матрица $X_t$, по одной строке на токен."
+    quantities = "Матрицы проекций обучаются, а запросы и ключи вычисляются для каждого входа."
     phrases = [
         "Нормировка нужна, чтобы сравнивать оценки в одном масштабе.",
         "В первом пункте видно, что скалярное произведение даёт оценку.",
@@ -63,11 +66,16 @@ def test_board_first_lesson_transcribes_the_exact_spoken_segments(tmp_path):
             point = next(item for item in data["board"] if item.get("number") == 1)
             block = next(item for item in data["board"] if item["label"] == "Нормировка")
             assert block.get("number") is None
-            return {"content": json.dumps({"segments": [
-                {"text": phrases[0], "focus": ""},
-                {"text": phrases[1], "focus": point["ref"]},
-                {"text": phrases[2], "focus": block["ref"]},
-            ]})}
+            return {"content": json.dumps({
+                "introduction": introduction,
+                "inputs": {"text": inputs, "focus": point["ref"]},
+                "quantities": {"text": quantities, "focus": ""},
+                "segments": [
+                    {"text": phrases[0], "focus": ""},
+                    {"text": phrases[1], "focus": point["ref"]},
+                    {"text": phrases[2], "focus": block["ref"]},
+                ],
+            })}
 
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
@@ -84,15 +92,16 @@ def test_board_first_lesson_transcribes_the_exact_spoken_segments(tmp_path):
         assert next(event for event in events if event["type"] == "user")["transcript"] is True
         kinds = [event["type"] for event in events]
         assert kinds.index("board") < kinds.index("delta") < kinds.index("audio")
-        assert "".join(event["text"] for event in events if event["type"] == "delta") == "\n\n".join(phrases)
+        spoken = [introduction, inputs, quantities, *phrases]
+        assert "".join(event["text"] for event in events if event["type"] == "delta") == "\n\n".join(spoken)
         audio = next(event for event in events if event["type"] == "audio")
         snapshot = client.get(path).json()
         board = snapshot["board"]["elements"]
         assert [board[cue["focus"]]["label"] if cue["focus"] else None for cue in audio["cues"]] == [
-            None, "Сравниваем запрос и ключ", "Нормировка",
+            None, "Сравниваем запрос и ключ", None, None, "Сравниваем запрос и ключ", "Нормировка",
         ]
-        assert snapshot["messages"][-1]["content"] == "\n\n".join(phrases)
-        assert app.state.voice.synthesized == phrases
+        assert snapshot["messages"][-1]["content"] == "\n\n".join(spoken)
+        assert app.state.voice.synthesized == spoken
 
 
 def test_native_board_narration_uses_tool_result_and_valid_targets(tmp_path):
@@ -126,6 +135,24 @@ def test_native_board_narration_uses_tool_result_and_valid_targets(tmp_path):
         snapshot = client.get(f"/api/sessions/{sid}").json()
         assert snapshot["board"]["elements"]["note"]["highlighted"] is False
         assert snapshot["messages"][-1]["content"] == "\n\n".join(voice.synthesized)
+        # Playback must work from a fresh connection without using the model.
+        app.state.model = None
+        with client.websocket_connect(f"/api/sessions/{sid}/live") as ws:
+            ws.send_json({"type": "replay", "request_id": "stale", "message_index": 1, "content": "Другой ответ."})
+            assert ws.receive_json() == {
+                "type": "error", "turn": "stale", "replay": True,
+                "message": "Транскрипт больше недоступен. Обновите урок.",
+            }
+            ws.send_json({
+                "type": "replay", "request_id": "repeat", "message_index": 1,
+                "content": snapshot["messages"][-1]["content"],
+            })
+            assert ws.receive_json()["type"] == "status"
+            replay = ws.receive_json()
+            assert replay == audio[0] | {"turn": "repeat"}
+            assert ws.receive_json()["type"] == "done"
+        assert voice.synthesized == [segment["text"] for segment in model.segments] * 2
+        assert client.get(f"/api/sessions/{sid}").json() == snapshot
 
 
 class StubVoice:
@@ -138,6 +165,32 @@ class StubVoice:
     def synthesize(self, text, _name):
         self.synthesized.append(text)
         return pcm_wav(b"\x34\x08" * 320)
+
+
+def test_replay_of_legacy_transcript_uses_the_saved_text(tmp_path):
+    app = create_app(Settings(data_dir=tmp_path))
+    with TestClient(app) as client:
+        app.state.model = None
+        voice = StubVoice()
+        app.state.voice = voice
+        sid = client.post("/api/sessions", json={"title": "Saved lesson"}).json()["id"]
+        transcript = "Кью обозначает запрос. Кэй обозначает ключ."
+        history = [
+            {"role": "assistant", "content": "Старая служебная запись", "spoken_only": True},
+            {"role": "user", "content": "Как читать обозначения?"},
+            {"role": "assistant", "content": transcript, "transcript": True},
+        ]
+        client.portal.call(app.state.graph.aupdate_state, graph_config(sid), {"history": history}, "speak")
+        path = f"/api/sessions/{sid}"
+        snapshot = client.get(path).json()
+        with client.websocket_connect(path + "/live") as ws:
+            ws.send_json({"type": "replay", "message_index": 1, "content": transcript})
+            assert ws.receive_json()["type"] == "status"
+            while (event := ws.receive_json())["type"] == "audio":
+                assert event["wav"]
+            assert event["type"] == "done"
+        assert " ".join(voice.synthesized) == transcript
+        assert client.get(path).json() == snapshot
 
 
 class StubModel:
@@ -161,7 +214,8 @@ class StubModel:
             self.narration_input = json.loads(messages[-1]["content"])
             if self.segments is None:
                 raise ValueError("malformed narration")
-            return {"role": "assistant", "content": json.dumps({"segments": self.segments})}
+            context = {"introduction": "", "inputs": None, "quantities": None} if "inputs" in fields else {}
+            return {"role": "assistant", "content": json.dumps(context | {"segments": self.segments})}
         if self.draw and not any(item["role"] == "tool" for item in messages):
             return {
                 "role": "assistant", "content": "", "tool_calls": [{

@@ -1,5 +1,62 @@
 import { expect, test } from "@playwright/test";
 
+test("replay a saved transcript with automatic speech off", async ({page, request}, info) => {
+  const created = await request.post("/api/sessions", {data:{title:"Transcript replay"}});
+  const {id} = await created.json();
+  const endpoint = "/api/sessions/" + id;
+  const transcript = "Точка x_t движется вдоль поля $v_{\\theta}$.";
+  try {
+    await page.addInitScript(session => {
+      localStorage.setItem("visual-tutor-session", session);
+      localStorage.setItem("visual-tutor-voice", "");
+      HTMLMediaElement.prototype.play = function () {
+        if (this.src.startsWith("blob:")) {
+          const html = document.documentElement;
+          html.dataset.clips = String(Number(html.dataset.clips ?? "0") + 1);
+        }
+        return Promise.resolve();
+      };
+    }, id);
+    await page.route(endpoint, async route => {
+      const response = await route.fetch();
+      await route.fulfill({response, json:{...await response.json(), messages:[
+        {role:"user", content:"Что означают Q и K?"},
+        {role:"assistant", transcript:true, content:transcript},
+      ]}});
+    });
+    const commands: Record<string, unknown>[] = [];
+    await page.routeWebSocket(endpoint + "/live", socket => {
+      socket.onMessage(payload => {
+        const event = JSON.parse(String(payload));
+        commands.push(event);
+        if (event.type === "cancel") {
+          socket.send(JSON.stringify({type:"cancelled"}));
+        } else if (event.type === "replay") {
+          const turn = event.request_id;
+          const wav = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==";
+          socket.send(JSON.stringify({turn, type:"audio", wav}));
+          socket.send(JSON.stringify({turn, type:"done"}));
+        }
+      });
+    });
+    await page.goto("/");
+    await expect(page.locator(".transcript .katex annotation")).toHaveText(["x_t", "v_{\\theta}"]);
+    const replay = page.getByRole("button", {name:"Озвучить", exact:true});
+    await replay.click();
+    await expect(page.locator("html")).toHaveAttribute("data-clips", "1");
+    expect(commands[0]).toMatchObject({type:"replay", message_index:1, content:transcript});
+    await page.getByRole("button", {name:"Остановить ответ"}).click();
+    await replay.click();
+    await expect(page.locator("html")).toHaveAttribute("data-clips", "2");
+    await expect(page.locator(".message")).toHaveCount(2);
+    expect(commands.map(command => command.type)).toEqual(["replay", "cancel", "replay"]);
+    await page.screenshot({path:info.outputPath("transcript-replay.png")});
+  } finally {
+    await page.close();
+    await expect.poll(async () => (await request.delete(endpoint)).status()).toBe(204);
+  }
+});
+
 test("a new typed question interrupts voice playback and drops queued fragments", async ({page, request}) => {
   const created = await request.post("/api/sessions", {data:{title:"Voice dialogue verification"}});
   expect(created.status()).toBe(201);

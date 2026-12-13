@@ -3,6 +3,7 @@ import json
 import logging
 import math
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TypedDict
 
@@ -14,12 +15,13 @@ from pydantic import BaseModel, Field
 
 from .board import Board, BoardAction
 from .diagram import refers_to_board, requests_diagram
-from .dialogue import DIRECT_SPEECH_PROMPT, SPOKEN_STYLE, ResponseFormat, choose_format
+from .dialogue import DIRECT_SPEECH_PROMPT, EXPLANATION_STYLE, SPOKEN_STYLE, ResponseFormat, choose_format
 from .embedding import Embeddings
 from .lesson import BOARD_PLAN_PROMPT, IllustratedLessonPlan, LessonPlan
 from .llm import LlamaClient
 from .narration import narrate
 from .store import Store
+from .telemetry import Telemetry
 from .voice import LANGUAGE_NAMES, Language
 
 SYSTEM = """You are Visual Tutor, a precise and encouraging teacher of maths, ML and computer science.
@@ -54,6 +56,21 @@ MODES = {
 MAX_ROUNDS = 4
 LOG = logging.getLogger(__name__)
 
+ARTICLE_SEARCH = """
+Use find_material when a question depends on the contents of the uploaded material. Query in
+the source language when known, using distinctive terms, dataset names or section headings.
+If the results do not support a requested claim, search again with a focused query based on
+what you found. Report the numbers needed to answer the question. Match each value to its
+table header, row, evaluation split and unit. Distinguish the authors' results from baselines.
+Quote exact equations only when their notation is unambiguous in the retrieved text. If PDF
+extraction obscures a fraction, index or operator, refer to the equation by number and explain
+it in words. If the available passages do not establish a claim, say what you could verify.
+Use standard terminology in the response language and keep the original term in parentheses
+if the translation is uncertain.
+"""
+
+TRACED_TOOLS = {"find_material": "retriever", "calculate": "tool", "assess": "tool"}
+
 
 class State(TypedDict, total=False):
     text: str
@@ -76,6 +93,7 @@ class TurnContext:
     board: Board
     apply: Callable[[BoardAction], Board]
     embeddings: Embeddings | None = None
+    telemetry: Telemetry | None = None
     initial_board: Board = field(init=False)
 
     def __post_init__(self):
@@ -148,10 +166,18 @@ def model_history(history: list[dict]) -> list[dict]:
     return [{"role": message["role"], "content": message["content"]} for message in history]
 
 
-def completed_transcript(state: State, text: str, *, board_page: int | None = None) -> State:
-    message = {"role": "assistant", "content": text, "transcript": True}
+def completed_transcript(
+    state: State, text: str, *, board_page: int | None = None,
+    segments: list[tuple[str, str | None]] | None = None,
+) -> State:
+    message = {
+        "role": "assistant", "content": text, "transcript": True,
+        "speech_language": state.get("language", "ru"),
+    }
     if board_page is not None:
         message["board_page"] = board_page
+    if segments:
+        message["speech_segments"] = segments
     return {"exchange": [], "history": [*state["history"], message]}
 
 
@@ -210,9 +236,10 @@ def build_graph(saver):
             {"label": el.label[:150], "latex": el.latex[:150], "number": el.number}
             for el in ctx.board.elements.values() if state["diagram_contextual"] and el.visible and el.label
         ]
+        language = LANGUAGE_NAMES[state.get("language", "ru")]
         data = {
             "question": state["text"],
-            "language": LANGUAGE_NAMES[state.get("language", "ru")],
+            "language": language,
             "conversation": [
                 {"role": message["role"], "content": message["content"][:700]}
                 for message in state["history"][-7:-1]
@@ -222,9 +249,12 @@ def build_graph(saver):
         if state["lesson_source"]:
             data["source_notes"] = state["lesson_source"][:5000]
         schema = IllustratedLessonPlan if requests_diagram(state["text"]) else LessonPlan
+        language_rule = "Пиши все текстовые поля доски по-русски." if language == "Russian" else (
+            "Write all board titles, labels and notes in English."
+        )
         try:
             result = await ctx.model.complete(
-                [{"role": "system", "content": BOARD_PLAN_PROMPT},
+                [{"role": "system", "content": f"{BOARD_PLAN_PROMPT}\n{language_rule}"},
                  {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
                 [], lambda _: None, thinking=False, response_schema=schema.model_json_schema(), max_tokens=3600,
             )
@@ -254,6 +284,7 @@ def build_graph(saver):
                 narration = await narrate(
                     ctx.model, state["text"], LANGUAGE_NAMES[state.get("language", "ru")],
                     before, ctx.board, history=state["history"][:-1], source=source,
+                    explain_lesson=state["response_format"] == "lesson",
                 )
         except (httpx.HTTPError, TimeoutError, ValueError) as exc:
             LOG.warning("Board narration unavailable (%s)", type(exc).__name__)
@@ -265,7 +296,7 @@ def build_graph(saver):
             return result
         writer({"type": "narration", "segments": narration})
         return completed_transcript(
-            state, "\n\n".join(text for text, _ in narration), board_page=ctx.board.page,
+            state, "\n\n".join(text for text, _ in narration), board_page=ctx.board.page, segments=narration,
         )
 
     async def tutor(state: State, runtime: Runtime[TurnContext]) -> State:
@@ -285,6 +316,8 @@ def build_graph(saver):
         mode = state.get("mode", "chat")
         history = state["history"]
         system = f"{SYSTEM}\nMode: {MODES[mode]}\nBoard state (data): {json.dumps(board, ensure_ascii=False)}"
+        if mode == "article":
+            system += ARTICLE_SEARCH
         if mastery:
             system += f"\nStudent evidence summary (data): {json.dumps(mastery, ensure_ascii=False)}"
         unavailable = {"assess"} if mode != "quiz" else set()
@@ -295,7 +328,7 @@ def build_graph(saver):
                    "For a new central concept, begin with its definition and purpose. "
                    "Skip definitions already explained in this lesson. "
                    "Refer to the source and page in speech when necessary.")
-        system += SPOKEN_STYLE
+        system += SPOKEN_STYLE + EXPLANATION_STYLE
         available = [item for item in TOOLS if item["function"]["name"] not in unavailable]
         result = await ctx.model.complete(
             [{"role": "system", "content": system},
@@ -321,36 +354,55 @@ def build_graph(saver):
         exchange = [*state["exchange"][:-1], assistant | {"tool_calls": calls}]
         for call in assistant["tool_calls"][:8]:
             name = call["function"]["name"]
+            observation = (
+                ctx.telemetry.span(
+                    name, as_type=TRACED_TOOLS[name],
+                    metadata={"round": state["rounds"] + 1, "call_id": call["id"]},
+                )
+                if ctx.telemetry is not None and name in TRACED_TOOLS else nullcontext()
+            )
             try:
-                args = json.loads(call["function"]["arguments"])
-                if not isinstance(args, dict):
-                    raise json.JSONDecodeError("Tool arguments must be an object", "", 0)
-                if name == "board" and state["response_format"] == "board":
-                    action = BoardAction.model_validate(args)
-                    ctx.board = ctx.apply(action)
-                    writer({"type": "board", "board": ctx.board.model_dump()})
-                    result = {"revision": ctx.board.revision}
-                elif name == "find_material":
-                    query = Search.model_validate(args).query
-                    result = ctx.store.search(ctx.session, query)
-                    if ctx.embeddings and ctx.store.documents(ctx.session):
-                        vectors = await asyncio.to_thread(ctx.embeddings.encode, [query], query=True)
-                        semantic = ctx.store.semantic_search(ctx.session, vectors[0])
-                        combined = {
-                            (row["doc_id"], row["page"], row["text"]): row
-                            for row in (result[:2] + semantic + result[2:])
-                        }
-                        result = list(combined.values())[:5]
-                elif name == "calculate":
-                    result = Calculation.model_validate(args).run()
-                elif name == "assess" and state.get("mode") == "quiz":
-                    assessment = Assessment.model_validate(args)
-                    if assessment.evidence.casefold() not in state["text"].casefold():
-                        raise ValueError("evidence must quote the latest student answer")
-                    ctx.store.assess(ctx.session, **assessment.model_dump())
-                    result = {"concept": assessment.concept, "score": assessment.score}
-                else:
-                    raise ValueError("tool unavailable")
+                with observation as span:
+                    args = json.loads(call["function"]["arguments"])
+                    if not isinstance(args, dict):
+                        raise json.JSONDecodeError("Tool arguments must be an object", "", 0)
+                    if name == "board" and state["response_format"] == "board":
+                        action = BoardAction.model_validate(args)
+                        ctx.board = ctx.apply(action)
+                        writer({"type": "board", "board": ctx.board.model_dump()})
+                        result = {"revision": ctx.board.revision}
+                    elif name == "find_material":
+                        query = Search.model_validate(args).query
+                        if span is not None and ctx.telemetry.capture_text:
+                            span.update(input=query)
+                        result = ctx.store.search(ctx.session, query)
+                        lexical_count = len(result)
+                        semantic = []
+                        if ctx.embeddings and ctx.store.documents(ctx.session):
+                            vectors = await asyncio.to_thread(ctx.embeddings.encode, [query], query=True)
+                            semantic = ctx.store.semantic_search(ctx.session, vectors[0])
+                            combined = {
+                                (row["doc_id"], row["page"], row["text"]): row
+                                for row in (result[:2] + semantic + result[2:])
+                            }
+                            result = list(combined.values())[:5]
+                        if span is not None:
+                            span.update(metadata={
+                                "lexical_hits": lexical_count,
+                                "semantic_hits": len(semantic),
+                                "result_count": len(result),
+                                "pages": [row["page"] for row in result],
+                            })
+                    elif name == "calculate":
+                        result = Calculation.model_validate(args).run()
+                    elif name == "assess" and state.get("mode") == "quiz":
+                        assessment = Assessment.model_validate(args)
+                        if assessment.evidence.casefold() not in state["text"].casefold():
+                            raise ValueError("evidence must quote the latest student answer")
+                        ctx.store.assess(ctx.session, **assessment.model_dump())
+                        result = {"concept": assessment.concept, "score": assessment.score}
+                    else:
+                        raise ValueError("tool unavailable")
             except json.JSONDecodeError:
                 # llama.cpp parses these arguments again when applying the next chat template.
                 call = call | {"function": call["function"] | {"arguments": "{}"}}

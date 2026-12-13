@@ -132,7 +132,10 @@ async def test_drawing_request_in_chat_creates_scene_when_model_never_calls_a_to
         async def complete(self, messages, tools, on_text, *, response_schema, **kwargs):
             data = json.loads(messages[-1]["content"])
             if "segments" in response_schema["properties"]:
-                return {"role": "assistant", "content": '{"segments":[{"text":"Готово.","focus":"A"}]}'}
+                return {"role": "assistant", "content": json.dumps({
+                    "introduction": "", "inputs": None, "quantities": None,
+                    "segments": [{"text": "Готово.", "focus": "A"}],
+                })}
             assert not data["current_board"] or "текущей" in data["question"]
             assert "answer" not in data
             is_rnn = "RNN" in data["question"]
@@ -210,7 +213,10 @@ async def test_requested_article_diagram_uses_retrieved_source(tmp_path):
                     },
                 })}
             if "segments" in fields:
-                return {"content": '{"segments":[{"text":"The identifier is on page two.","focus":"A"}]}'}
+                return {"content": json.dumps({
+                    "introduction": "", "inputs": None, "quantities": None,
+                    "segments": [{"text": "The identifier is on page two.", "focus": "A"}],
+                })}
             if messages[-1]["role"] == "tool":
                 passages = json.loads(messages[-1]["content"])
                 assert passages[0]["page"] == 2 and "ORION-742" in passages[0]["text"]

@@ -28,7 +28,7 @@ def test_normalize_markdown_keeps_speakable_math():
 def test_speaks_nested_attention_formula_and_stresses_token_inflections():
     text = normalize(r"Для токенов: \(\frac{QK^{\mathsf{T}}}{\sqrt{d_k}}\). Потом softmax.")
     assert "то́кенов" in text
-    assert "ка транспонированная" in text
+    assert "кэй транспонированная" in text
     assert "делённое на корень из дэ с индексом ка" in text
     assert "софтма́кс" in text
     assert "\\" not in text
@@ -60,6 +60,11 @@ def test_names_initialisms_and_reads_recurrence_in_math_environment():
     ("Вес g_{i+1}, затем gᵢ.", "Вес джи с индексом ай плюс один, затем джи с индексом ай."),
     (r"Вес g_2 и прогноз p_{\text{model}}.", "Вес джи с индексом два и прогноз пэ с индексом модели."),
     ("LLM, MoE, GPT-4, RAG и VLM.", "эль эль э́м, мо́ е, джи пи ти́ четыре, ра́г и ви эль э́м."),
+    ("Запрос Q, ключ K и значения V.", "Запрос кью, ключ кэй и значения ви."),
+    ("Q — запрос. K — ключ. V — значение. A — веса. O — выход.",
+     "кью — запрос. кэй — ключ. ви — значение. эй — веса. оу — выход."),
+    (r"Берём матрицу **A** и получаем $O=AV$.", "Берём матрицу эй и получаем оу равно эй ви."),
+    (r"Из $A_i$ берём строку для Q.", "Из эй с индексом ай берём строку для кью."),
 ])
 def test_speech_normalizer_preserves_numbers_indices_and_technical_names(source, expected):
     assert normalize(source, "ru") == expected
@@ -71,11 +76,11 @@ def test_pinned_pronunciations_reach_the_russian_synthesizer(monkeypatch):
 
     def render(text, name):
         assert name == "ru"
-        assert text == "Эксперт один вычисляет джи с индексом ай. Это мо́ е и джи пи ти́."
+        assert text == "Эксперт один вычисляет джи с индексом ай. Матрица эй даёт выход оу. Это мо́ е и джи пи ти́."
         return encode_wav(b"\x02\x00" * 100, NARRATION_RATE)
 
     monkeypatch.setattr(voice, "_synthesize_text", render)
-    assert voice.synthesize("Эксперт 1 вычисляет g_i. Это MoE и GPT.", "ru")
+    assert voice.synthesize("Эксперт 1 вычисляет g_i. Матрица A даёт выход O. Это MoE и GPT.", "ru")
 
 
 def test_mixed_speech_keeps_terms_and_formula_in_one_russian_track(monkeypatch):
