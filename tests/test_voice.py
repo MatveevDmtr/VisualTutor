@@ -1,5 +1,6 @@
 import wave
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,16 +72,39 @@ def test_mixed_speech_keeps_terms_and_formula_in_one_russian_track(monkeypatch):
 
 
 def test_whisper_detects_and_decodes_only_selected_languages(tmp_path):
-    from types import SimpleNamespace
-
     class Whisper:
         def detect_language(self, **_kwargs):
             return "ko", .52, [("ko", .52), ("en", .33), ("ru", .12)]
 
         def transcribe(self, _samples, *, language, **_kwargs):
-            return [SimpleNamespace(text=language)], None
+            return [SimpleNamespace(text=language, words=[])], None
 
     voice = Voice(tmp_path, {})
     voice._stt = Whisper()
     assert voice.recognize(b"\0" * 3200, ("ru", "en")) == ("en", "en")
     assert voice.recognize(b"\0" * 3200, ("ru",)) == ("ru", "ru")
+
+
+@pytest.mark.parametrize(("confidence", "expected"), [
+    (.42, "Объясни mixture of experts, пожалуйста."),
+    (.94, "Объясни спектральный миксер, пожалуйста."),
+])
+def test_mixed_terms_replace_only_aligned_uncertain_words(tmp_path, confidence, expected):
+    def word(text, start, end, probability=.96):
+        return SimpleNamespace(word=text, start=start, end=end, probability=probability)
+
+    class Whisper:
+        def transcribe(self, _samples, *, language, hotwords, **kwargs):
+            if language == "ru":
+                assert "mixture of experts" in hotwords
+                words = [word(" Объясни", .2, .8), word(" спектральный", .9, 1.3, confidence),
+                         word(" миксер,", 1.3, 1.8, confidence), word(" пожалуйста.", 1.9, 2.4)]
+            else:
+                assert hotwords is None
+                words = [word(" Explain", .2, .8), word(" mixture", .9, 1.2, .7), word(" of", 1.2, 1.4),
+                         word(" experts,", 1.4, 1.8), word(" please.", 1.9, 2.4)]
+            return [SimpleNamespace(text="".join(w.word for w in words), words=words)], None
+
+    voice = Voice(tmp_path, {})
+    voice._stt = Whisper()
+    assert voice.recognize(b"\0" * 32_000, ("ru",)) == (expected, "ru")

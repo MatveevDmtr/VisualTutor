@@ -13,6 +13,7 @@ test("point to the current audio segment's board object and clear focus on stop"
       elements: [
         { id: "query", kind: "rectangle", label: "Запрос" },
         { id: "value", kind: "circle", label: "Значение", x: 400, y: 1850 },
+        { id: "signal", kind: "connector", source: "query", target: "value", edge_role: "conditioning", latex: "V" },
       ],
     } });
     expect(updated.ok()).toBeTruthy();
@@ -56,7 +57,7 @@ test("point to the current audio segment's board object and clear focus on stop"
         socket.send(JSON.stringify({type: "user", turn, text: incoming.text}));
         socket.send(JSON.stringify({type: "delta", turn, text: "Объяснение."}));
         socket.send(JSON.stringify({type: "audio", turn, wav: "AAAA", cues: [
-          {start_ms: 0, focus: "query"}, {start_ms: 1000, focus: "value"},
+          {start_ms: 0, focus: "query"}, {start_ms: 650, focus: "signal"}, {start_ms: 1000, focus: "value"},
         ]}));
       });
     });
@@ -79,6 +80,8 @@ test("point to the current audio segment's board object and clear focus on stop"
     await expect(focused).toHaveCount(0);
     await page.evaluate("window.beginClip()");
     await expect(focused).toHaveAttribute("data-narration-focus", "query");
+    await page.evaluate("window.positionClip(0.7)");
+    await expect(focused).toHaveAttribute("data-narration-focus", "signal");
     await page.evaluate("window.positionClip(1.1)");
     await expect(focused).toHaveAttribute("data-narration-focus", "value");
     await expect(page.locator('[data-object="value"]')).toBeInViewport();

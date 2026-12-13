@@ -6,6 +6,7 @@ export type Element = {
   id: string; kind: string; label: string; x: number; y: number; width: number; height: number;
   latex?: string;
   number?: number | null;
+  edge_role?: "flow" | "skip" | "feedback" | "conditioning" | null;
   visible: boolean; highlighted: boolean; source: string | null; target: string | null;
   members: string[]; values: number[][]; simulation: string | null; parameters: Record<string, number>;
   style: { fill: string; stroke: string }; animation: string | null;

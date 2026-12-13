@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import katex from "katex";
 import "katex/dist/katex.min.css";
 import type { Board as Scene, Element } from "./types";
@@ -98,17 +98,41 @@ function edgeDistance(el: Element, dx: number, dy: number) {
   return Math.min(el.width / (2 * Math.abs(dx)), el.height / (2 * Math.abs(dy)));
 }
 
-function Formula({ latex }: { latex: string }) {
+function Formula({ latex, display = false }: { latex: string; display?: boolean }) {
+  const container = useRef<HTMLSpanElement>(null);
+  const content = useRef<HTMLSpanElement>(null);
   const html = useMemo(() => {
     const raw = latex.trim();
-    // Some structured model responses escape every TeX command twice.
-    const source = /(?<!\\)\\[A-Za-z]/.test(raw) ? raw : raw.replace(/(?<!\\)\\\\(?=[A-Za-z]{2})/g, "\\");
+    // Preserve LaTeX row endings while correcting double-escaped commands in generated JSON.
+    const source = raw.replace(/(?<!\\)\\\\\\\\(?!\\)/g, "\\\\")
+      .replace(/(?<!\\)\\\\(?=(?:[A-Za-z]{2,}\{|left\b|right\b|top\b|cdot\b|times\b|sqrt\b|partial\b))/g, "\\");
     const delimited = source.match(/^\$\$([\s\S]+)\$\$$|^\$([^$]+)\$$|^\\\(([\s\S]+)\\\)$|^\\\[([\s\S]+)\\\]$/);
-    return katex.renderToString(delimited?.slice(1).find(Boolean) ?? source, {
+    const math = delimited?.slice(1).find(Boolean) ?? source;
+    const options = {
       throwOnError: false, trust: false, maxExpand: 200, maxSize: 5, strict: "ignore",
-    });
-  }, [latex]);
-  return <span className="board-formula" dangerouslySetInnerHTML={{__html:html}}/>;
+      displayMode: display,
+    } as const;
+    const rendered = katex.renderToString(math, options);
+    if (source !== raw && rendered.includes("katex-error")) {
+      return katex.renderToString(raw, options);
+    }
+    return rendered;
+  }, [latex, display]);
+  useLayoutEffect(() => {
+    const outer = container.current!, inner = content.current!;
+    const fit = () => {
+      const factor = outer.clientWidth / Math.max(1, inner.offsetWidth);
+      if (factor > 0) inner.style.zoom = String(Math.min(1, factor));
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(outer);
+    fit();
+    void document.fonts.ready.then(fit);
+    return () => observer.disconnect();
+  }, [html]);
+  return <span ref={container} className="board-formula">
+    <span ref={content} className="board-formula-content" dangerouslySetInnerHTML={{__html:html}}/>
+  </span>;
 }
 
 function Connector({ el, from, to, elements, focused }: {
@@ -128,28 +152,35 @@ function Connector({ el, from, to, elements, focused }: {
   const middle = (x1 + x2) / 2;
   let path = horizontal ? `M${x1},${y1} C${middle},${y1} ${middle},${y2} ${x2},${y2}` : `M${x1},${y1} L${x2},${y2}`;
   let labelY = (y1 + y2) / 2;
-  if (horizontal && Math.abs(x2 - x1) > 230) {
+  if (horizontal && (Math.abs(x2 - x1) > 230 || el.edge_role === "feedback" || el.edge_role === "skip")) {
     const obstacles = Object.values(elements).filter(item => item.visible && item.kind !== "group" && !isConnector(item)
+      && item.kind !== "lesson_point" && item.kind !== "equation"
       && item.id !== from.id && item.id !== to.id
       && item.x + item.width > Math.min(x1, x2) && item.x < Math.max(x1, x2));
-    if (obstacles.some(item => item.y + item.height >= Math.min(y1, y2) && item.y <= Math.max(y1, y2))) {
-      const above = Math.min(y1, y2, ...obstacles.map(item => item.y)) - 30;
-      const below = Math.max(y1, y2, ...obstacles.map(item => item.y + item.height)) + 29;
+    if (el.edge_role === "feedback" || el.edge_role === "skip"
+        || obstacles.some(item => item.y + item.height >= Math.min(y1, y2) && item.y <= Math.max(y1, y2))) {
+      const above = Math.min(from.y, to.y, ...obstacles.map(item => item.y)) - 26;
+      const below = Math.max(from.y + from.height, to.y + to.height,
+        ...obstacles.map(item => item.y + item.height)) + 24;
       const distance = (y: number) => Math.abs(y - y1) + Math.abs(y - y2);
-      labelY = distance(above) < distance(below) ? above : below;
-      const bend = 74 * sign;
+      labelY = el.edge_role === "feedback" ? below : (distance(above) < distance(below) ? above : below);
+      const bend = Math.min(74, Math.abs(x2 - x1) / 2) * sign;
       path = `M${x1},${y1} C${x1+bend/2},${y1} ${x1+bend/2},${labelY} ${x1+bend},${labelY}`
         + ` L${x2-bend},${labelY} C${x2-bend/2},${labelY} ${x2-bend/2},${y2} ${x2},${y2}`;
     }
   }
-  const captionHeight = el.latex && el.label ? 43 : 28;
-  const captionX = horizontal ? middle - 64 : middle + 10;
-  const captionY = labelY - (horizontal ? captionHeight + 4 : captionHeight / 2);
-  return <g data-object={el.id} data-kind={el.kind}>
+  const captionHeight = el.latex ? (el.label ? 50 : 36) : 28;
+  const captionWidth = horizontal ? Math.min(190, Math.max(76, Math.abs(x2 - x1) - 8)) : 138;
+  const captionX = horizontal ? middle - captionWidth / 2 : middle + 10;
+  const captionY = el.edge_role === "feedback" && horizontal ? labelY + 5
+    : labelY - (horizontal ? captionHeight + 4 : captionHeight / 2);
+  const dashed = el.edge_role === "skip" || el.edge_role === "feedback" || el.edge_role === "conditioning";
+  return <g data-object={el.id} data-kind={el.kind} data-edge-role={el.edge_role ?? undefined}>
     {focused && <path data-narration-focus={el.id} aria-hidden="true" className="narration-edge" d={path} fill="none"/>}
-    <path d={path} fill="none" stroke={el.style.stroke} strokeWidth={2} markerEnd="url(#arrowhead)"/>
-    {(el.label || el.latex) && <foreignObject x={captionX} y={captionY} width={128} height={captionHeight}>
-      <div className="edge-caption">
+    <path d={path} fill="none" stroke={el.style.stroke} strokeWidth={2.25} markerEnd="url(#arrowhead)"
+      strokeDasharray={dashed ? (el.edge_role === "conditioning" ? "3 5" : "7 5") : undefined}/>
+    {(el.label || el.latex) && <foreignObject x={captionX} y={captionY} width={captionWidth} height={captionHeight}>
+      <div className="edge-caption" style={el.edge_role ? {backgroundColor:el.style.fill} : undefined}>
         {el.label && <span>{el.label}</span>}
         {el.latex && <Formula latex={el.latex}/>}
       </div>
@@ -168,16 +199,20 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
   const opts = { fill: el.style.fill, stroke: el.style.stroke, strokeWidth: 1.8 };
   if (el.simulation === "pendulum") shape = <Pendulum el={el}/>;
   else if (["function_plot","scatter_plot","coordinate_system"].includes(el.kind)) shape=<Plot el={el}/>;
-  else if (["matrix","heatmap"].includes(el.kind) || (el.kind==="tensor" && el.values.length)) shape=<Grid el={el}/>;
+  else if (el.kind === "heatmap" || (["matrix","tensor"].includes(el.kind) && el.values.length)) shape=<Grid el={el}/>;
   else if (el.kind === "vector_field") shape=<VectorField el={el}/>;
   else if (el.kind === "equation") {
     shape=<foreignObject width={el.width} height={el.height}>
-      <div className="board-equation"><Formula latex={el.latex || el.label}/></div>
+      <div className={el.label && el.latex ? "board-equation formula-panel" : "board-equation"}
+        style={el.label && el.latex ? {background:el.style.fill,borderColor:el.style.stroke} : undefined}>
+        {el.latex && el.label && <span>{el.label}</span>}
+        <Formula latex={el.latex || el.label} display={!!(el.label && el.latex)}/>
+      </div>
     </foreignObject>;
   } else if (el.kind === "lesson_title" || el.kind === "lesson_point") {
     shape=<foreignObject width={el.width} height={el.height}>
       {el.kind === "lesson_title"
-        ? <div className="lesson-board-title">{el.label}</div>
+        ? <div className="lesson-board-title">{el.label}{el.latex && <Formula latex={el.latex}/>}</div>
         : <div className="lesson-board-point">
             <span className="lesson-point-number">{el.number ?? "•"}</span>
             <div className="lesson-point-content">
@@ -188,9 +223,9 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
     </foreignObject>;
   } else if (el.kind === "group") {
     shape=<>
-      <rect width={el.width} height={el.height} rx={17} {...opts}/>
-      <foreignObject x={14} y={7} width={Math.max(1, el.width - 28)} height={27}>
-        <div className="board-group-label">{el.label}</div>
+      <rect width={el.width} height={el.height} rx={17} {...opts} fillOpacity={.64} strokeOpacity={.55}/>
+      <foreignObject x={14} y={7} width={Math.max(1, el.width - 28)} height={30}>
+        <div className="board-group-label"><span>{el.label}</span>{el.latex && <Formula latex={el.latex}/>}</div>
       </foreignObject>
     </>;
   } else if (["text","legend","annotation"].includes(el.kind)) {
@@ -207,6 +242,14 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
             stroke={el.style.stroke} strokeWidth={2} markerEnd="url(#arrowhead)"/>
         : el.kind==="diamond" ? <polygon points={`${el.width/2},0 ${el.width},${el.height/2} ${el.width/2},${el.height} 0,${el.height/2}`} {...opts} strokeLinejoin="round"/>
         : el.kind==="parallelogram" ? <polygon points={`18,0 ${el.width},0 ${el.width-18},${el.height} 0,${el.height}`} {...opts} strokeLinejoin="round"/>
+        : el.kind==="encoder" || el.kind==="decoder" ? <polygon
+            points={el.kind==="encoder" ? `0,0 ${el.width},16 ${el.width},${el.height-16} 0,${el.height}`
+              : `0,16 ${el.width},0 ${el.width},${el.height} 0,${el.height-16}`} {...opts} strokeLinejoin="round"/>
+        : el.kind==="matrix" ? <g className="symbolic-matrix">
+            <rect width={el.width} height={el.height} rx={8} {...opts}/>
+            {[1,2,3].map(i => <line key={i} x1={el.width*i/4} x2={el.width*i/4} y2={el.height} stroke={opts.stroke}/>)}
+            {[1,2].map(i => <line key={i} y1={el.height*i/3} y2={el.height*i/3} x2={el.width} stroke={opts.stroke}/>)}
+          </g>
         : el.kind==="tensor" ? <g>
             <rect x={12} width={Math.max(1,el.width-12)} height={Math.max(1,el.height-12)} rx={9}
               {...opts} fillOpacity={.45}/>
@@ -220,7 +263,7 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
         : <rect width={el.width} height={el.height} rx={el.kind==="pill" ? el.height/2 : 11} {...opts}/>}
       <foreignObject width={el.width} height={el.height}>
         <div className="object-label">
-          <span>{el.label || (el.kind==="image" ? "Изображение" : "")}</span>
+          {(el.label || el.kind==="image") && <span>{el.label || "Изображение"}</span>}
           {el.latex && <Formula latex={el.latex}/>}
         </div>
       </foreignObject>
@@ -270,7 +313,7 @@ export function Whiteboard({ board, focus, scale, add, disabled, onParameter }: 
       {entries.length ? <svg className="scene" viewBox={`${minX} ${minY} ${width} ${maxY-minY}`} aria-label="Объекты учебной доски"
         style={{width:`${scale}%`, minWidth}}>
         <defs><marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-          <path d="M0 0L7 3.5L0 7Z" fill="#665284"/>
+          <path d="M0 0L7 3.5L0 7Z" fill="context-stroke"/>
         </marker></defs>
         {[...entries.filter(e=>e.kind==="group"), ...entries.filter(isConnector),
           ...entries.filter(e=>e.kind!=="group" && !isConnector(e))].map(el => (

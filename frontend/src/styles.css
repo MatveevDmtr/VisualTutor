@@ -91,8 +91,17 @@ small { color: var(--quiet); }
 [data-kind="parallelogram"] .object-label { padding-inline:26px; }
 [data-kind="neural_network_layer"] .object-label { padding-left:29%; }
 [data-kind="tensor"] .object-label { padding:14px 21px 4px 10px; }
-.board-formula { display:inline-block; max-width:100%; color:#33234d; font-weight:400; line-height:1.35; }
+.board-formula { display:inline-block; max-width:100%; flex-shrink:0; color:#23263d; font-weight:400; line-height:1.35; }
+.board-formula-content { display:inline-block; width:max-content; white-space:nowrap; }
+.board-formula-content .katex-display { margin:0; }
 .board-equation { justify-content:center; font-size:18px; }
+.board-equation.formula-panel { flex-direction:column; gap:8px; padding:10px 18px; border:1px solid; border-radius:14px; }
+.formula-panel > span:first-child { font-size:14px; font-weight:700; color:#435571; }
+.formula-panel .board-formula { font-size:22px; }
+.symbolic-matrix line { opacity:.24; }
+[data-kind="matrix"] .object-label > span { background:#ffffffcf; border-radius:5px; padding:0 5px; }
+[data-kind="circle"] .object-label { padding-inline:9px; }
+[data-kind="encoder"] .object-label,[data-kind="decoder"] .object-label { padding-inline:23px; }
 .board-label { font-size:18px; }
 .board-label.annotation { align-items:flex-start; justify-content:center; flex-direction:column; gap:2px; background:#fffdf5; border:1px solid #e5d9bc; border-left:3px solid #b68a45; border-radius:7px; padding:4px 8px; font-size:12px; line-height:1.25; }
 .board-label.annotation .board-formula { font-size:13px; }
@@ -101,8 +110,9 @@ small { color: var(--quiet); }
 .lesson-point-number { flex:none; display:grid; place-items:center; min-width:27px; height:27px; padding:0 4px; border-radius:7px; background:#eee7f8; color:#553683; font-size:16px; font-weight:720; }
 .lesson-point-content { min-width:0; font-size:17px; line-height:1.3; font-weight:610; overflow-wrap:anywhere; }
 .lesson-point-content .board-formula { margin-top:5px; font-size:19px; }
-.board-group-label { font-size:14px; font-weight:720; color:#5a4975; line-height:26px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.edge-caption { display:flex; flex-direction:column; align-items:center; justify-content:center; width:max-content; max-width:100%; height:100%; margin:auto; padding:1px 4px; border-radius:5px; background:#fffcf6f5; color:#514767; font-size:11px; text-align:center; line-height:1.3; overflow:hidden; }
+.board-group-label { display:flex; align-items:center; gap:8px; font-size:14px; font-weight:720; color:#40506a; line-height:26px; white-space:nowrap; overflow:hidden; }
+.board-group-label > span:first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.edge-caption { display:flex; flex-direction:column; align-items:center; justify-content:center; width:max-content; max-width:100%; min-height:22px; margin:auto; padding:3px 6px; border-radius:8px; background:#fffcf6f5; color:#344157; font-size:11px; text-align:center; line-height:1.15; }
 .edge-caption .board-formula { font-size:13px; }
 .chart-label { fill:#35264d; font-size:14px; font-weight:650; }
 .axis-label { fill:#635977; font-size:11px; }

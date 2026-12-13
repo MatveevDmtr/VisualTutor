@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .board import Board, BoardAction, Element, Style
+from .board import Board, BoardAction, EdgeRole, Element, Style
 
 _REQUEST = re.compile(
     r"\b(?:нарисуй(?:те)?|изобрази(?:те)?|draw|sketch)\b"
@@ -61,11 +61,20 @@ def requests_diagram(text: str) -> bool:
     )
 
 
+Tone = Literal["blue", "green", "amber", "violet", "slate"]
+Shape = Literal[
+    "auto", "rectangle", "circle", "diamond", "pill", "parallelogram",
+    "layer", "tensor", "matrix", "encoder", "decoder",
+]
+
+
 class DiagramNode(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    label: str = Field(min_length=1, max_length=56)
+    label: str = Field(max_length=56)
     column: int = Field(ge=0, le=4)
-    shape: Literal["auto", "rectangle", "circle", "diamond", "pill", "parallelogram", "layer", "tensor"] = "auto"
+    lane: int | None = Field(default=None, ge=0, le=4)
+    shape: Shape = "auto"
+    tone: Tone | None = None
     latex: str = Field(max_length=120)
 
 
@@ -75,6 +84,7 @@ class DiagramEdge(BaseModel):
     target: int = Field(ge=0, le=11)
     label: str = Field(default="", max_length=36)
     latex: str = Field(max_length=120)
+    kind: EdgeRole = "flow"
 
 
 class DiagramSection(BaseModel):
@@ -82,6 +92,8 @@ class DiagramSection(BaseModel):
     title: str = Field(min_length=1, max_length=60)
     from_column: int = Field(ge=0, le=4)
     to_column: int = Field(ge=0, le=4)
+    tone: Tone | None = None
+    latex: str = Field(default="", max_length=100)
 
 
 class DiagramNote(BaseModel):
@@ -91,6 +103,19 @@ class DiagramNote(BaseModel):
     latex: str = Field(max_length=120)
 
 
+class DiagramFormula(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    text: str = Field(max_length=150)
+    latex: str = Field(min_length=1, max_length=260)
+
+
+PALETTE: dict[Tone, Style] = {
+    "blue": Style(fill="#e8f2fc", stroke="#326aa5"),
+    "green": Style(fill="#e6f3e8", stroke="#347a52"),
+    "amber": Style(fill="#fff1dc", stroke="#9b6426"),
+    "violet": Style(fill="#f0eafa", stroke="#7050a1"),
+    "slate": Style(fill="#eef2f7", stroke="#5b6880"),
+}
 NODE_STYLES = {
     "rectangle": Style(fill="#f0eafa", stroke="#645290"),
     "circle": Style(fill="#fff0e5", stroke="#9a5c37"),
@@ -99,7 +124,19 @@ NODE_STYLES = {
     "parallelogram": Style(fill="#e9f1fc", stroke="#45699b"),
     "layer": Style(fill="#eee9fb", stroke="#5b4a9a"),
     "tensor": Style(fill="#e4f4f4", stroke="#30777e"),
+    "encoder": PALETTE["blue"],
+    "decoder": PALETTE["blue"],
+    "matrix": PALETTE["slate"],
 }
+EDGE_STYLES = {
+    "flow": PALETTE["slate"],
+    "skip": PALETTE["green"],
+    "feedback": PALETTE["violet"],
+    "conditioning": PALETTE["blue"],
+}
+NODE_WIDTH = 200
+COLUMN_STEP = 285
+ROW_STEP = 174
 TENSOR_LABEL = re.compile(r"\b(?:тензор\w*|карт[аы]\s+признаков|tensor|feature maps?)\b", re.IGNORECASE)
 LAYER_LABEL = re.compile(
     r"\b(?:сло[йяеиёв]\w*|св[её]ртк\w*|энкод\w*|декод\w*|кодиров\w*|"
@@ -115,6 +152,30 @@ class Diagram(BaseModel):
     edges: list[DiagramEdge] = Field(min_length=1, max_length=20)
     sections: list[DiagramSection] = Field(max_length=3)
     notes: list[DiagramNote] = Field(max_length=4)
+    formula: DiagramFormula | None = None
+
+    def rows(self, columns: list[int]) -> dict[int, float]:
+        counts = Counter(node.column for node in self.nodes)
+        rows = {}
+        for column in columns:
+            indices = [i for i, node in enumerate(self.nodes) if node.column == column]
+            used = set()
+            for i in indices:
+                lane = self.nodes[i].lane
+                if lane is not None and lane not in used:
+                    rows[i] = lane
+                    used.add(lane)
+            center = (max(counts.values()) - counts[column]) / 2
+            for position, i in enumerate(indices):
+                if i in rows:
+                    continue
+                row = center + position
+                while any(abs(row - other) < 1 for other in used):
+                    row += 1
+                rows[i] = row
+                used.add(row)
+        top = min(rows.values())
+        return {i: row - top for i, row in rows.items()}
 
     def action(self, board: Board) -> BoardAction:
         links = {(edge.source, edge.target): edge for edge in self.edges}
@@ -125,15 +186,12 @@ class Diagram(BaseModel):
         top = max(
             (element.y + element.height + 70 for element in board.elements.values()
              if self.page_mode == "continue" and element.visible and element.kind not in ("connector", "graph_edge")),
-            default=68,
+            default=94,
         )
         columns = sorted({node.column for node in self.nodes})
-        counts = Counter(node.column for node in self.nodes)
-        rows: Counter[int] = Counter()
+        rows = self.rows(columns)
         nodes: list[Element] = []
         for i, node in enumerate(self.nodes):
-            row = rows[node.column] + (max(counts.values()) - counts[node.column]) / 2
-            rows[node.column] += 1
             shape = node.shape
             if shape in ("auto", "rectangle"):
                 if TENSOR_LABEL.search(node.label):
@@ -142,17 +200,20 @@ class Diagram(BaseModel):
                     shape = "layer"
             if shape == "auto":
                 shape = "pill" if node.column in (columns[0], columns[-1]) else "rectangle"
-            height = 108 if shape in ("circle", "diamond") else 80
+            height = 96 if shape in ("circle", "diamond", "matrix", "encoder", "decoder") else 84
+            width = 96 if shape == "circle" and len(node.label) < 18 and len(node.latex) <= 24 else NODE_WIDTH
             nodes.append(Element(
                 id=f"{prefix}-node-{i}", kind="neural_network_layer" if shape == "layer" else shape,
                 label=node.label, latex=node.latex,
-                x=48 + 288 * columns.index(node.column), y=top + 180 * row + (108 - height) / 2,
-                width=182, height=height, style=NODE_STYLES[shape],
+                x=48 + COLUMN_STEP * columns.index(node.column) + (NODE_WIDTH - width) / 2,
+                y=top + ROW_STEP * rows[i] + (96 - height) / 2,
+                width=width, height=height, style=PALETTE[node.tone] if node.tone else NODE_STYLES[shape],
             ))
         connectors = [
             Element(
                 id=f"{prefix}-edge-{i}", kind="connector", label=edge.label, latex=edge.latex,
                 source=nodes[edge.source].id, target=nodes[edge.target].id,
+                edge_role=edge.kind, style=EDGE_STYLES[edge.kind],
             )
             for i, edge in enumerate(links.values())
         ]
@@ -163,7 +224,8 @@ class Diagram(BaseModel):
             anchor = nodes[note.node]
             notes[note.node] = Element(
                 id=f"{prefix}-note-{note.node}", kind="annotation", label=note.text, latex=note.latex,
-                x=anchor.x, y=anchor.y + anchor.height + 9, width=anchor.width, height=55,
+                x=anchor.x + (anchor.width - NODE_WIDTH) / 2, y=anchor.y + anchor.height + 8,
+                width=NODE_WIDTH, height=62,
             )
         groups = []
         grouped_columns = set()
@@ -174,19 +236,27 @@ class Diagram(BaseModel):
                 continue
             bounds = [nodes[i] for i in indices] + [notes[i] for i in indices if i in notes]
             x = min(item.x for item in bounds) - 16
-            y = min(item.y for item in bounds) - 37
+            y = min(item.y for item in bounds) - 42
             width = max(item.x + item.width for item in bounds) + 16 - x
             height = max(item.y + item.height for item in bounds) + 14 - y
             if height > 1200:
                 continue
             groups.append(Element(
-                id=f"{prefix}-group-{len(groups)}", kind="group", label=section.title,
+                id=f"{prefix}-group-{len(groups)}", kind="group", label=section.title, latex=section.latex,
                 x=x, y=y, width=width, height=height,
                 members=[nodes[i].id for i in indices],
-                style=Style(fill="#f5f2fa", stroke="#a69abc"),
+                style=PALETTE[section.tone or "slate"],
             ))
             grouped_columns.update(span)
+        panels = []
+        if self.formula:
+            diagram_bottom = max(el.y + el.height for el in [*nodes, *notes.values(), *groups])
+            panels.append(Element(
+                id=f"{prefix}-formula", kind="equation", label=self.formula.text, latex=self.formula.latex,
+                x=48, y=diagram_bottom + 104, width=max(600, NODE_WIDTH + COLUMN_STEP * (len(columns) - 1)),
+                height=110, style=PALETTE["blue"],
+            ))
         return BoardAction(
             op="new" if self.page_mode == "new" else "add",
-            elements=[*groups, *nodes, *connectors, *notes.values()], expected_revision=board.revision,
+            elements=[*groups, *nodes, *connectors, *notes.values(), *panels], expected_revision=board.revision,
         )

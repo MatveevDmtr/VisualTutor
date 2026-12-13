@@ -17,6 +17,8 @@ Kind = Literal[
     "matrix",
     "tensor",
     "neural_network_layer",
+    "encoder",
+    "decoder",
     "graph_node",
     "graph_edge",
     "coordinate_system",
@@ -31,6 +33,7 @@ Kind = Literal[
     "lesson_point",
 ]
 SimulationKind = Literal["sine", "quadratic", "gradient_descent", "pendulum"]
+EdgeRole = Literal["flow", "skip", "feedback", "conditioning"]
 
 
 class BoardError(ValueError):
@@ -59,6 +62,7 @@ class Element(BaseModel):
     semantic_id: str = Field(default="", max_length=100)
     source: ElementId | None = None
     target: ElementId | None = None
+    edge_role: EdgeRole | None = None
     members: list[ElementId] = Field(default_factory=list, max_length=64)
     values: list[list[float]] = Field(default_factory=list, max_length=128)
     simulation: SimulationKind | None = None

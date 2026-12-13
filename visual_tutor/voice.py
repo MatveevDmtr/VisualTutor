@@ -10,11 +10,11 @@ from typing import Literal
 import httpx
 
 from .speech_text import normalize, russian_pronunciation
+from .stt_terms import HOTWORDS, has_uncertain_russian_words, restore_english_terms
 
 SAMPLE_RATE = 16_000
 NARRATION_RATE = 24_000
 MAX_PCM = 2 * SAMPLE_RATE * 90
-HOTWORDS = "attention self-attention softmax backpropagation PyTorch Qwen LoRA gradient descent flow matching"
 LOG = logging.getLogger(__name__)
 SENTENCE_END = re.compile(r"[.!?…](?=\s)")
 Language = Literal["ru", "en"]
@@ -143,17 +143,24 @@ class Voice:
                 _, _, scores = self._stt.detect_language(audio=samples, vad_filter=True)
                 probabilities = dict(scores)
                 language = max(languages, key=lambda candidate: probabilities.get(candidate, 0.0))
-            segments, _ = self._stt.transcribe(
-                samples,
-                beam_size=3,
-                vad_filter=True,
-                language=language,
-                hotwords=HOTWORDS,
-                condition_on_previous_text=False,
-                # Per-segment detection would bypass the selected language list.
-                multilingual=False,
-            )
-            return " ".join(segment.text.strip() for segment in segments).strip(), language
+            def decode(code: Language, *, hints: str | None, timestamps: bool):
+                segments, _ = self._stt.transcribe(
+                    samples, beam_size=3, vad_filter=True, language=code, hotwords=hints,
+                    condition_on_previous_text=False, word_timestamps=timestamps,
+                    # Per-segment detection would bypass the selected language list.
+                    multilingual=False,
+                )
+                return list(segments)
+
+            segments = decode(language, hints=HOTWORDS, timestamps=language == "ru")
+            text = " ".join(segment.text.strip() for segment in segments).strip()
+            if language == "ru":
+                primary = [word for segment in segments for word in (segment.words or [])]
+                if has_uncertain_russian_words(primary):
+                    english = decode("en", hints=None, timestamps=True)
+                    alternative = [word for segment in english for word in (segment.words or [])]
+                    text = restore_english_terms(primary, alternative)
+            return text, language
 
     def synthesize(self, text: str, name: str) -> bytes:
         available = self.describe()["voices"]

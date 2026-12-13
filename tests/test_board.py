@@ -2,6 +2,7 @@ import pytest
 
 from visual_tutor.board import Board, BoardAction, BoardError
 from visual_tutor.diagram import Diagram
+from visual_tutor.lesson import LessonPlan
 
 
 def test_revision_and_element_identity():
@@ -89,3 +90,46 @@ def test_neural_layers_and_feature_maps_use_meaningful_shapes_with_generic_model
     assert [element.kind for element in plan.action(Board()).elements] == [
         "neural_network_layer", "tensor", "connector",
     ]
+def test_technical_diagram_preserves_roles_lanes_and_formula_panel():
+    diagram = Diagram.model_validate({
+        "nodes": [
+            {"label": "Запросы", "column": 0, "lane": 0, "shape": "matrix", "tone": "blue", "latex": "Q"},
+            {"label": "Ключи", "column": 0, "lane": 2, "shape": "matrix", "tone": "green", "latex": "K"},
+            {"label": "Оценки", "column": 1, "lane": 1, "latex": r"QK^{\top}"},
+        ],
+        "edges": [
+            {"source": 0, "target": 2, "kind": "flow", "latex": "Q"},
+            {"source": 1, "target": 2, "kind": "flow", "latex": "K"},
+            {"source": 2, "target": 1, "kind": "feedback", "latex": r"\nabla_K L"},
+        ],
+        "sections": [{"title": "Проекции", "from_column": 0, "to_column": 0, "latex": "Q,K"}],
+        "notes": [],
+        "formula": {"text": "Масштабированные оценки", "latex": r"S=\frac{QK^{\top}}{\sqrt{d_k}}"},
+    })
+    elements = diagram.action(Board()).elements
+    queries, keys, scores = [e for e in elements if "-node-" in e.id]
+    assert queries.y < scores.y < keys.y
+    assert queries.kind == "matrix" and queries.style.stroke != keys.style.stroke
+    assert next(e for e in elements if e.kind == "group").latex == "Q,K"
+    assert next(e for e in elements if e.kind == "equation").width > 500
+    feedback = next(e for e in elements if e.kind == "connector" and e.edge_role == "feedback")
+    assert (feedback.source, feedback.target) == (scores.id, keys.id)
+
+
+def test_lesson_places_a_long_formula_in_a_separate_panel():
+    formula = r"q(x_{t-1}\mid x_t,x_0)=\frac{q(x_t\mid x_{t-1})q(x_{t-1}\mid x_0)}{q(x_t\mid x_0)}"
+    plan = LessonPlan.model_validate({
+        "title": "Обратный переход",
+        "points": [{"text": "Вычисляем условное распределение", "latex": formula}],
+        "diagram": {
+            "nodes": [{"label": "", "column": 0, "shape": "circle", "latex": "x_t"},
+                      {"label": "", "column": 1, "shape": "circle", "latex": "x_{t-1}"}],
+            "edges": [{"source": 0, "target": 1, "kind": "feedback", "latex": ""}],
+            "sections": [], "notes": [],
+        },
+    })
+    elements = plan.action(Board(), can_continue=False).elements
+    panel = next(e for e in elements if e.kind == "equation")
+    point = next(e for e in elements if e.kind == "lesson_point")
+    assert panel.latex == formula and not point.latex
+    assert point.number == 1 and point.y >= panel.y + panel.height
