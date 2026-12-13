@@ -211,11 +211,13 @@ function ObjectNode({ el, elements, focused }: { el: Element; elements: Scene["e
   else if (el.kind === "heatmap" || (["matrix","tensor"].includes(el.kind) && el.values.length)) shape=<Grid el={el}/>;
   else if (el.kind === "vector_field") shape=<VectorField el={el}/>;
   else if (el.kind === "equation") {
+    const panel = !!(el.label && el.latex);
     shape=<foreignObject width={el.width} height={el.height}>
-      <div className={el.label && el.latex ? "board-equation formula-panel" : "board-equation"}
-        style={el.label && el.latex ? {background:el.style.fill,borderColor:el.style.stroke} : undefined}>
-        {el.latex && el.label && <span className="formula-panel-title"><BoardText text={el.label}/></span>}
-        <Formula latex={el.latex || el.label} display={!!(el.label && el.latex)}/>
+      <div className={panel ? "board-equation formula-panel" : "board-equation"}
+        style={panel ? {background:el.style.fill,borderColor:el.style.stroke} : undefined}>
+        {panel && el.label.trim() !== el.latex?.trim()
+          && <span className="formula-panel-title"><BoardText text={el.label}/></span>}
+        <Formula latex={el.latex || el.label} display={panel}/>
       </div>
     </foreignObject>;
   } else if (el.kind === "lesson_title" || el.kind === "lesson_point") {

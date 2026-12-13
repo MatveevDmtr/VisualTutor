@@ -28,6 +28,8 @@ test("render a technical figure with distinct paths and formulas throughout", as
       {id:"equation", kind:"equation", label:"Веса A_{ij} и переход q(x_{t-1}|x_t)",
         latex:"\\begin{aligned}A &= \\operatorname{softmax}(S)\\\\Y &= AV\\end{aligned}",
         x:48, y:585, width:700, height:110},
+      {id:"duplicate", kind:"equation", label:"q(x_t)=\\frac{a}{b}", latex:"q(x_t)=\\frac{a}{b}",
+        x:48, y:710, width:700, height:90},
     ]}});
     expect(board.ok()).toBeTruthy();
     await page.addInitScript(session => localStorage.setItem("visual-tutor-session", session), id);
@@ -47,6 +49,8 @@ test("render a technical figure with distinct paths and formulas throughout", as
     await expect(scene.locator('[data-object="scale"] .mfrac')).toBeVisible();
     await expect(scene.locator('[data-object="equation"] .mtable')).toBeVisible();
     await expect(scene.locator('[data-object="equation"] .formula-panel-title .katex')).toHaveCount(2);
+    await expect(scene.locator('[data-object="duplicate"] .katex')).toHaveCount(1);
+    await expect(scene.locator('[data-object="duplicate"] .formula-panel-title')).toHaveCount(0);
     const arrows = await scene.locator('[data-object$="-proj"] path[marker-end]').evaluateAll(paths =>
       paths.map(path => path.getAttribute("d")));
     expect(new Set(arrows).size).toBe(3);
