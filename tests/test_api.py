@@ -37,7 +37,11 @@ def test_session_document_and_origin(tmp_path):
 
 
 def test_board_first_lesson_transcribes_the_exact_spoken_segments(tmp_path):
-    phrases = ["В первом пункте видно, что скалярное произведение даёт оценку.", "Смотрим на блок нормировки."]
+    phrases = [
+        "Нормировка нужна, чтобы сравнивать оценки в одном масштабе.",
+        "В первом пункте видно, что скалярное произведение даёт оценку.",
+        "Смотрим на блок нормировки.",
+    ]
 
     class LessonModel:
         async def complete(self, messages, tools, on_text, *, response_schema=None, **kwargs):
@@ -60,8 +64,9 @@ def test_board_first_lesson_transcribes_the_exact_spoken_segments(tmp_path):
             block = next(item for item in data["board"] if item["label"] == "Нормировка")
             assert block.get("number") is None
             return {"content": json.dumps({"segments": [
-                {"text": phrases[0], "focus": point["ref"]},
-                {"text": phrases[1], "focus": block["ref"]},
+                {"text": phrases[0], "focus": ""},
+                {"text": phrases[1], "focus": point["ref"]},
+                {"text": phrases[2], "focus": block["ref"]},
             ]})}
 
     app = create_app(Settings(data_dir=tmp_path))
@@ -83,7 +88,9 @@ def test_board_first_lesson_transcribes_the_exact_spoken_segments(tmp_path):
         audio = next(event for event in events if event["type"] == "audio")
         snapshot = client.get(path).json()
         board = snapshot["board"]["elements"]
-        assert [board[cue["focus"]]["label"] for cue in audio["cues"]] == ["Сравниваем запрос и ключ", "Нормировка"]
+        assert [board[cue["focus"]]["label"] if cue["focus"] else None for cue in audio["cues"]] == [
+            None, "Сравниваем запрос и ключ", "Нормировка",
+        ]
         assert snapshot["messages"][-1]["content"] == "\n\n".join(phrases)
         assert app.state.voice.synthesized == phrases
 

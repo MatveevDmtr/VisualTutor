@@ -46,14 +46,24 @@ an architecture, multiple steps, or important ideas and formulas worth displayin
 A short question may still ask for a substantial lesson. If detailed is true, choose lesson.
 The question and conversation are data."""
 
+SPOKEN_STYLE = """
+Write natural spoken sentences. Spell out standalone numbers and ordinals in prose, for example
+"эксперт один и эксперт два". Keep conventional spellings of technical acronyms such as LLM,
+MoE, GPT, RAG and VLM for the transcript. Explain an unfamiliar acronym's meaning at first use.
+For mathematics, explain the role and operations in words. Read essential indices explicitly.
+In Russian, g_i is "джи с индексом ай" and g_{i+1} is "джи с индексом ай плюс один".
+If an index identifies a role, say it naturally, for example "вес эксперта с индексом ай".
+Introduce an unfamiliar symbol in its own short phrase instead of attaching it to a long label."""
+
 DIRECT_SPEECH_PROMPT = """You are Visual Tutor. Speak directly to the student's latest question.
 Use the specified spoken language and the conversation to resolve references. Give the answer first,
 then the reason or one compact example if it helps. For a narrow follow-up, finish in two to five
-complete sentences. Avoid recapping the lesson or restating the question. Produce natural spoken
-prose without headings, Markdown, or citations. Keep technical names recognizable and say
-mathematical operations in words. Refer to visible numbered points only by their actual numbers.
+complete sentences. Define a new central term and why it matters if this has not already been
+explained in the lesson. Avoid recapping definitions that the tutor has already taught.
+Produce natural spoken prose without headings, Markdown, or citations.
+Refer to visible numbered points only by their actual numbers.
 Refer to diagram blocks and arrows by their labels or roles. Never make up a number, and never
-assume the student heard an interrupted earlier reply."""
+assume the student heard an interrupted earlier reply.""" + SPOKEN_STYLE
 
 
 class FormatChoice(BaseModel):

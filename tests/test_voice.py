@@ -45,10 +45,37 @@ def test_names_initialisms_and_reads_recurrence_in_math_environment():
     spoken = normalize(
         r"RNN и GPT-4. \[\begin{aligned}h_t &= \tanh(W_h h_{t-1} + \hat{x})\end{aligned}\]"
     )
-    assert "эр эн эн и джи пи ти 4" in spoken
+    assert "эр эн эн и джи пи ти́ четыре" in spoken
     assert "гиперболический тангенс" in spoken
     assert "икс с крышкой" in spoken
     assert "формула приведена" not in spoken
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("Такие как Эксперт 1 и Эксперт 2.", "Такие как Эксперт один и Эксперт два."),
+    ("Эксперт 12 получает 0,05.", "Эксперт двенадцать получает ноль запятая ноль пять."),
+    ("Замеры: 42 и 1024.", "Замеры: сорок два и одна тысяча двадцать четыре."),
+    ("Вес g_i.", "Вес джи с индексом ай."),
+    (r"Вес \(g_{i+1}\).", "Вес джи с индексом ай плюс один."),
+    ("Вес g_{i+1}, затем gᵢ.", "Вес джи с индексом ай плюс один, затем джи с индексом ай."),
+    (r"Вес g_2 и прогноз p_{\text{model}}.", "Вес джи с индексом два и прогноз пэ с индексом модели."),
+    ("LLM, MoE, GPT-4, RAG и VLM.", "эль эль э́м, мо́ е, джи пи ти́ четыре, ра́г и ви эль э́м."),
+])
+def test_speech_normalizer_preserves_numbers_indices_and_technical_names(source, expected):
+    assert normalize(source, "ru") == expected
+
+
+def test_pinned_pronunciations_reach_the_russian_synthesizer(monkeypatch):
+    voice = Voice(None, {})
+    monkeypatch.setattr(voice, "describe", lambda: {"voices": ["ru", "en"]})
+
+    def render(text, name):
+        assert name == "ru"
+        assert text == "Эксперт один вычисляет джи с индексом ай. Это мо́ е и джи пи ти́."
+        return encode_wav(b"\x02\x00" * 100, NARRATION_RATE)
+
+    monkeypatch.setattr(voice, "_synthesize_text", render)
+    assert voice.synthesize("Эксперт 1 вычисляет g_i. Это MoE и GPT.", "ru")
 
 
 def test_mixed_speech_keeps_terms_and_formula_in_one_russian_track(monkeypatch):

@@ -6,10 +6,17 @@ from collections.abc import Callable
 
 MATH_SPAN = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]|(?<!\\)\$\$(.*?)\$\$|(?<!\\)\$([^$\n]+)\$", re.DOTALL)
 MATH_TOKEN = re.compile(r"\\[A-Za-z]+|\d+(?:\.\d+)?|[A-Z](?![a-z])|[A-Za-z]+|[А-Яа-яЁё]+|\S")
-BARE_INDEX = re.compile(r"(?<![\w\\])(?:[A-Z]{1,4}|[a-z])(?:[_^](?:\{[A-Za-z0-9]+\}|[A-Za-z0-9]+))+(?!\w)")
+RAW_ARGUMENT = r"\{(?:[^{}]|\{[^{}]*\})*\}"
+BARE_INDEX = re.compile(
+    rf"(?<![\w\\])(?:[A-Z]{{1,4}}|[a-z])(?:[_^](?:{RAW_ARGUMENT}|\\[A-Za-z]+|[A-Za-z0-9]+))+(?!\w)"
+)
+SUBSCRIPTS = "₀₁₂₃₄₅₆₇₈₉ₐₑᵢⱼₖₘₙₒₚᵣₛₜᵤᵥₓ₊₋"
+SUBSCRIPT_TABLE = str.maketrans(SUBSCRIPTS, "0123456789aeijkmnoprstuvx+-")
+UNICODE_INDEX = re.compile(rf"(?<!\w)([A-Za-z])([{SUBSCRIPTS}]+)(?!\w)")
 LATIN_TOKEN = r"[A-Za-z][A-Za-z0-9]*(?:[-.'’][A-Za-z0-9]+)*"
 LATIN_WORD = re.compile(rf"(?<![A-Za-z0-9]){LATIN_TOKEN}")
 NUMBER = re.compile(r"\b(\d+)[.,](\d+)\b")
+INTEGER = re.compile(r"(?<!\w)([-−]?)([0-9]+)(?!\w)")
 TOKEN_INFLECTION = re.compile(r"\bтокен(?:ами|ах|ам|ов|ом|а|у|е|ы)?\b", re.IGNORECASE)
 INITIALISM = re.compile(r"\b([A-Z]{2,})(?:[-‑–]?(\d+))?\b")
 MATH_ENVIRONMENT = re.compile(
@@ -151,8 +158,8 @@ MATH_COMMAND = re.compile(
     r"(?:" + "|".join(map(re.escape, (*COMMANDS, *ACCENTS, r"\frac", r"\dfrac", r"\tfrac", r"\sqrt", r"\lim"))) + r")\b"
 )
 WRAPPERS = {r"\mathrm", r"\mathsf", r"\mathbf", r"\mathbb", r"\mathcal", r"\operatorname", r"\text", r"\mbox"}
-RAW_ARGUMENT = r"\{(?:[^{}]|\{[^{}]*\})*\}"
 RAW_FORMULA = re.compile(rf"\\[A-Za-z]+(?:\s*{RAW_ARGUMENT}){{1,2}}|\\[A-Za-z]+(?:\s+[A-Za-z0-9]\b)?")
+INLINE_MATH = re.compile(rf"{BARE_INDEX.pattern}|{RAW_FORMULA.pattern}")
 RUSSIAN_LETTERS = dict(
     zip(
         "abcdefghijklmnopqrstuvwxyz",
@@ -187,6 +194,7 @@ RUSSIAN_LETTERS = dict(
         strict=True,
     )
 )
+MATH_LETTERS = RUSSIAN_LETTERS | {"g": "джи", "i": "ай"}
 GLOSSARY = {
     "self-attention": "сэлф-атте́ншн",
     "cross-attention": "кросс-атте́ншн",
@@ -206,6 +214,9 @@ GLOSSARY = {
     "ReLU": "рэлу́",
     "GELU": "джэлу́",
 }
+ACRONYMS = {
+    "LLM": "эль эль э́м", "VLM": "ви эль э́м", "MoE": "мо́ е", "GPT": "джи пи ти́", "RAG": "ра́г",
+}
 INITIALISM_LETTERS = RUSSIAN_LETTERS | {
     "c": "си", "g": "джи", "h": "эйч", "p": "пи", "t": "ти", "w": "дабл-ю", "y": "уай",
 }
@@ -222,12 +233,66 @@ IPA_TO_CYRILLIC = {
     "ɾ": "т", " ": " ",
 }
 IPA_SOUND = re.compile("|".join(IPA_TO_CYRILLIC))
+ACRONYM = re.compile(
+    r"(?<!\w)(" + "|".join(ACRONYMS) + r")(?:[-‑–]?(\d+))?(?!\w)",
+    re.IGNORECASE,
+)
+ACRONYM_PRONUNCIATION = {term.casefold(): value for term, value in ACRONYMS.items()}
+UNITS = (
+    "ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять",
+    "десять", "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать",
+    "шестнадцать", "семнадцать", "восемнадцать", "девятнадцать",
+)
+TENS = ("", "десять", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят",
+        "семьдесят", "восемьдесят", "девяносто")
+HUNDREDS = ("", "сто", "двести", "триста", "четыреста", "пятьсот",
+            "шестьсот", "семьсот", "восемьсот", "девятьсот")
+SCALES = (
+    ("миллиард", "миллиарда", "миллиардов"),
+    ("миллион", "миллиона", "миллионов"),
+    ("тысяча", "тысячи", "тысяч"),
+)
+
+
+def _russian_integer(digits: str) -> str:
+    if len(digits) > 12 or (len(digits) > 1 and digits.startswith("0")):
+        return " ".join(UNITS[int(digit)] for digit in digits)
+    number = int(digits)
+    parts = []
+    for power, names in zip((9, 6, 3), SCALES, strict=True):
+        group, number = divmod(number, 10**power)
+        if group:
+            ending = group % 10
+            form = 2 if 11 <= group % 100 <= 14 else (0 if ending == 1 else 1 if 2 <= ending <= 4 else 2)
+            group_words = _russian_hundreds(group, feminine=power == 3)
+            parts.extend((group_words, names[form]))
+    if number or not parts:
+        parts.append(_russian_hundreds(number) if number else UNITS[0])
+    return " ".join(parts)
+
+
+def _russian_hundreds(value: int, *, feminine: bool = False) -> str:
+    hundreds, value = divmod(value, 100)
+    tens, units = divmod(value, 10) if value >= 20 else (0, value)
+    word = {1: "одна", 2: "две"}.get(units, UNITS[units]) if feminine else UNITS[units]
+    return " ".join(filter(None, (HUNDREDS[hundreds], TENS[tens], word if units else "")))
 
 
 def _decimal(match: re.Match, english: bool) -> str:
-    mark = "point" if english else "запятая"
+    if not english:
+        fraction = " ".join(UNITS[int(digit)] for digit in match[2])
+        return f"{_russian_integer(match[1])} запятая {fraction}"
     fraction = " ".join(match[2]) if match[2].startswith("0") else match[2]
-    return f"{match[1]} {mark} {fraction}"
+    return f"{match[1]} point {fraction}"
+
+
+def _acronym(match: re.Match, english: bool) -> str:
+    name = match[1]
+    if english:
+        words = "rag" if name.casefold() == "rag" else " ".join(name.upper())
+    else:
+        words = ACRONYM_PRONUNCIATION[name.casefold()]
+    return f"{words} {match[2]}" if match[2] else words
 
 
 def _spell_initialism(match: re.Match, english: bool) -> str:
@@ -346,7 +411,7 @@ class _Math:
         if NUMBER.fullmatch(token):
             return NUMBER.sub(lambda match: _decimal(match, self.english), token)
         if not self.english and len(token) == 1 and token.casefold() in RUSSIAN_LETTERS:
-            return RUSSIAN_LETTERS[token.casefold()]
+            return MATH_LETTERS[token.casefold()]
         return token
 
 
@@ -361,6 +426,7 @@ def normalize(text: str, language: str = "ru", *, preserve_english: bool = False
     text = re.sub(r"(?s)```.*?(?:```|$)|~~~.*?(?:~~~|$)|<svg\b.*?(?:</svg\s*>|$)", " ", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"https?://\S+", " ", text)
+    text = UNICODE_INDEX.sub(lambda match: match[1] + "_{" + match[2].translate(SUBSCRIPT_TABLE) + "}", text)
     if MATH_SPAN.search(text):
         text = MATH_SPAN.sub(
             lambda match: (
@@ -368,9 +434,8 @@ def normalize(text: str, language: str = "ru", *, preserve_english: bool = False
             ),
             text,
         )
-    if MATH_COMMAND.search(text):
-        text = RAW_FORMULA.sub(lambda match: f" {speak_math(match[0], english)} ", text)
-    text = BARE_INDEX.sub(lambda match: f" {speak_math(match[0], english)} ", text)
+    inline = INLINE_MATH if MATH_COMMAND.search(text) else BARE_INDEX
+    text = inline.sub(lambda match: f" {speak_math(match[0], english)} ", text)
     text = re.sub(
         r"\^\s*(?:\{([23])\}|([23])(?!\d))",
         lambda match: f" {SYMBOLS['²' if (match[1] or match[2]) == '2' else '³'][english]} ",
@@ -379,6 +444,7 @@ def normalize(text: str, language: str = "ru", *, preserve_english: bool = False
     for symbol in ("π", "α", "β", "θ", "Σ", "²", "³", "×", "≤", "≥", "=", "≠", "∈", "∉"):
         text = text.replace(symbol, f" {SYMBOLS[symbol][english]} ")
     text = NUMBER.sub(lambda match: _decimal(match, english), text)
+    text = ACRONYM.sub(lambda match: _acronym(match, english), text)
     if not english:
         text = TOKEN_INFLECTION.sub(lambda match: match[0][:2] + "\u0301" + match[0][2:], text)
         if not preserve_english:
@@ -386,6 +452,8 @@ def normalize(text: str, language: str = "ru", *, preserve_english: bool = False
         text = re.sub(r"\b[QKV]\b", lambda match: RUSSIAN_LETTERS[match[0].lower()], text)
     if english or not preserve_english:
         text = INITIALISM.sub(lambda match: _spell_initialism(match, english), text)
+    if not english:
+        text = INTEGER.sub(lambda match: ("минус " if match[1] else "") + _russian_integer(match[2]), text)
     text = " ".join(re.sub(r"[#`$*_{}|\[\]\\]", " ", text).split())
     return re.sub(r"\s+([,.!?;:])", r"\1", text)
 

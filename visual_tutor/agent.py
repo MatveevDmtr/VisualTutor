@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from .board import Board, BoardAction
 from .diagram import refers_to_board, requests_diagram
-from .dialogue import DIRECT_SPEECH_PROMPT, ResponseFormat, choose_format
+from .dialogue import DIRECT_SPEECH_PROMPT, SPOKEN_STYLE, ResponseFormat, choose_format
 from .embedding import Embeddings
 from .lesson import BOARD_PLAN_PROMPT, IllustratedLessonPlan, LessonPlan
 from .llm import LlamaClient
@@ -292,7 +292,10 @@ def build_graph(saver):
             unavailable.add("board")
         language = LANGUAGE_NAMES[state.get("language", "ru")]
         system += (f"\nAnswer aloud in {language}. Use complete spoken sentences without Markdown. "
-                   "Use words to explain important formulas. Refer to the source and page in speech when necessary.")
+                   "For a new central concept, begin with its definition and purpose. "
+                   "Skip definitions already explained in this lesson. "
+                   "Refer to the source and page in speech when necessary.")
+        system += SPOKEN_STYLE
         available = [item for item in TOOLS if item["function"]["name"] not in unavailable]
         result = await ctx.model.complete(
             [{"role": "system", "content": system},
