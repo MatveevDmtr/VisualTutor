@@ -42,6 +42,10 @@ for an external input that controls a step.
 Place compact state symbols or operations in the node latex, transformation factors and
 conditional distributions on the edge latex, and an important long equation in diagram.formula
 below the diagram. If the student asks to show a standalone equation, populate diagram.formula.
+Verify every edge against its actual endpoints. For a conditional transition from state a to state
+b, the arrow points from a to b, and its distribution is labelled p(b given a and optional
+conditioning). If a formula belongs to the reverse transition, put it on the reverse arrow.
+Keep prior, exact posterior, and learned approximation distinct when a lesson includes them.
 Use notes for brief explanations near a node. Keep labels short and unnumbered,
 plain text only. When a symbol alone labels a node, leave its text label empty and fill latex.
 Use KaTeX math such as fractions, transposes, hats, matrices and aligned expressions. Keep plain

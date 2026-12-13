@@ -12,7 +12,9 @@ test("save selected languages and show a transcript with numbered notes and time
     const result = await request.patch(path + "/board", {data:{op:"add", elements:[
       {id:"heading", kind:"lesson_title", label:"Порядок вычислений", x:48, y:28, width:858, height:58},
       {id:"operation", kind:"rectangle", label:"Нормировка", x:48, y:120, width:182, height:80},
-      {id:"note", kind:"lesson_point", number:1, label:"Сравниваем запрос и ключ", latex:"QK^{\\mathsf T}",
+      {id:"note", kind:"lesson_point", number:1,
+        label:"Распределение q(x_{t-1} | x_t, x_0) и модель p_\\theta(x). Оценка \\[\\hat{x}_0\\].",
+        latex:"QK^{\\mathsf T}",
         x:48, y:244, width:858, height:109},
     ]}});
     expect(result.ok()).toBeTruthy();
@@ -72,7 +74,10 @@ test("save selected languages and show a transcript with numbered notes and time
     expect(selected).toEqual(["ru", "en"]);
     const note = page.locator('[data-object="note"]');
     await expect(note.locator(".lesson-point-number")).toHaveText("1");
-    await expect(note.locator(".katex")).toBeVisible();
+    await expect(note.locator(".katex")).toHaveCount(4);
+    await expect(note.locator(".katex-error")).toHaveCount(0);
+    await expect(note.locator(".lesson-point-content")).toContainText("Распределение");
+    await expect(note.locator(".lesson-point-content")).toContainText("и модель");
     await expect(page.locator('[data-object="operation"] .lesson-point-number')).toHaveCount(0);
     const focus = page.locator("[data-narration-focus]");
     await page.evaluate("window.setClipTime(0.4)");

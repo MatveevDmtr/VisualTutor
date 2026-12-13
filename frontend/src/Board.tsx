@@ -137,7 +137,14 @@ function Formula({ latex, display = false }: { latex: string; display?: boolean 
   </span>;
 }
 
-const BOARD_MATH = /(\$[^$\n]+\$|\\\([^\n]*?\\\)|(?<![\p{L}\p{N}_])(?:[A-Za-z]\([^()\n]*?[_^][^()\n]*?\)|[A-Za-z][_^](?:\{[^{}\n]+\}|[A-Za-z0-9]+))(?![\p{L}\p{N}_]))/u;
+const MATH_DELIMITED = /\$\$[\s\S]+?\$\$|\$[^$\n]+\$|\\\([^\n]*?\\\)|\\\[[\s\S]*?\\\]/u;
+const MATH_SYMBOL = /[A-Za-z](?:[_^](?:\{[^{}\n]+\}|\\[A-Za-z]+|[A-Za-z0-9]+))+/u;
+const MATH_FUNCTION = /[A-Za-z]\([^()\n]*?[_^|\\][^()\n]*?\)/u;
+const BOARD_MATH = new RegExp(
+  "(" + MATH_DELIMITED.source + "|(?<![\\p{L}\\p{N}_])(?:" + MATH_SYMBOL.source
+  + "(?:\\([^()\\n]*\\))?|" + MATH_FUNCTION.source + ")(?![\\p{L}\\p{N}_]))",
+  "u",
+);
 
 function BoardText({ text }: { text: string }) {
   return <>{text.split(BOARD_MATH).map((part, i) => i % 2 ? <Formula key={i} latex={part}/> : part)}</>;
