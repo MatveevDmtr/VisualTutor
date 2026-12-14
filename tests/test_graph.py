@@ -1,6 +1,7 @@
 import json
 from uuid import uuid4
 
+import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from visual_tutor.agent import TurnContext, build_graph
@@ -197,7 +198,8 @@ async def test_graph_calls_board_tool_then_persists_visible_transcript(tmp_path)
         assert store.board(sid).elements["a"].label == "Matrix"
 
 
-async def test_requested_article_diagram_uses_retrieved_source(tmp_path):
+@pytest.mark.parametrize("model_calls_search", [True, False])
+async def test_requested_article_diagram_uses_retrieved_source(tmp_path, model_calls_search):
     class ArticleModel:
         async def complete(self, messages, tools, on_text, *, response_schema=None, **kwargs):
             fields = (response_schema or {}).get("properties", {})
@@ -218,10 +220,14 @@ async def test_requested_article_diagram_uses_retrieved_source(tmp_path):
                     "segments": [{"text": "The identifier is on page two.", "focus": "A"}],
                 })}
             if messages[-1]["role"] == "tool":
+                assert not kwargs.get("require_tool")
                 passages = json.loads(messages[-1]["content"])
                 assert passages[0]["page"] == 2 and "ORION-742" in passages[0]["text"]
                 return {"role": "assistant", "content": "The document describes identifier ORION-742 on page two."}
-            assert any(item["function"]["name"] == "find_material" for item in tools)
+            assert kwargs.get("require_tool")
+            assert [item["function"]["name"] for item in tools] == ["find_material"]
+            if not model_calls_search:
+                return {"role": "assistant", "content": "An answer without consulting the document."}
             return {"role": "assistant", "content": "", "tool_calls": [{
                 "type": "function", "id": "sources",
                 "function": {"name": "find_material", "arguments": '{"query":"identifier"}'},
@@ -233,7 +239,7 @@ async def test_requested_article_diagram_uses_retrieved_source(tmp_path):
     async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "graph.db")) as saver:
         ctx = TurnContext(sid, ArticleModel(), store, Board(), lambda action: store.board_action(sid, action, "a1"))
         result = await build_graph(saver).ainvoke(
-            {"text": "Draw a diagram of the article.", "mode": "article", "language": "en"},
+            {"text": "Draw a diagram of the identifier in the article.", "mode": "article", "language": "en"},
             {"configurable": {"thread_id": sid}}, context=ctx,
         )
     assert result["history"][-1]["content"] == "The identifier is on page two."

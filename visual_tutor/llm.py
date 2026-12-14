@@ -34,6 +34,7 @@ class LlamaClient:
         thinking: bool = False,
         response_schema: dict | None = None,
         max_tokens: int | None = None,
+        require_tool: bool = False,
     ) -> dict:
         payload = {
             "model": self.model,
@@ -45,6 +46,8 @@ class LlamaClient:
         }
         if tools:
             payload["tools"] = tools
+            if require_tool:
+                payload["tool_choice"] = "required"
         if response_schema is not None:
             payload["response_format"] = {"type": "json_object", "schema": response_schema}
             payload["max_tokens"] = 2400

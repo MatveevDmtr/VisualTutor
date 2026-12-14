@@ -6,12 +6,13 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TypedDict
+from uuid import uuid4
 
 import httpx
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .board import Board, BoardAction
 from .diagram import refers_to_board, requests_diagram
@@ -109,6 +110,27 @@ class Assessment(BaseModel):
 
 class Search(BaseModel):
     query: str = Field(min_length=2, max_length=500)
+
+
+def first_material_call(result: dict, fallback_query: str) -> dict:
+    for call in result.get("tool_calls", []):
+        function = call["function"]
+        if function["name"] != "find_material":
+            continue
+        try:
+            query = Search.model_validate_json(function["arguments"]).query.strip()
+        except ValidationError:
+            continue
+        if len(query) >= 2:
+            return call
+    return {
+        "id": f"call_{uuid4().hex}",
+        "type": "function",
+        "function": {
+            "name": "find_material",
+            "arguments": Search(query=fallback_query[:500]).model_dump_json(),
+        },
+    }
 
 
 class Calculation(BaseModel):
@@ -315,6 +337,7 @@ def build_graph(saver):
         ]
         mode = state.get("mode", "chat")
         history = state["history"]
+        documents = ctx.store.documents(ctx.session) if mode == "article" and state["rounds"] == 0 else []
         system = f"{SYSTEM}\nMode: {MODES[mode]}\nBoard state (data): {json.dumps(board, ensure_ascii=False)}"
         if mode == "article":
             system += ARTICLE_SEARCH
@@ -330,13 +353,21 @@ def build_graph(saver):
                    "Refer to the source and page in speech when necessary.")
         system += SPOKEN_STYLE + EXPLANATION_STYLE
         available = [item for item in TOOLS if item["function"]["name"] not in unavailable]
+        if documents:
+            available = [item for item in available if item["function"]["name"] == "find_material"]
+            system += "\nStart by searching the uploaded material before drafting an answer."
         result = await ctx.model.complete(
             [{"role": "system", "content": system},
              *model_history(history[-21:-1]), *state["exchange"]],
             available if state["rounds"] < MAX_ROUNDS else [],
             lambda _: None,
             thinking=state.get("thinking", False),
+            require_tool=bool(documents),
         )
+        if documents:
+            question = state["text"].strip()
+            query = question if len(question) >= 2 else documents[0]["title"]
+            result = {"role": "assistant", "content": "", "tool_calls": [first_material_call(result, query)]}
         exchange = [*state["exchange"], result]
         if result.get("tool_calls"):
             if state["rounds"] >= MAX_ROUNDS:

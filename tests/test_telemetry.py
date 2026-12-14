@@ -47,6 +47,7 @@ def test_turn_exports_nested_spans_without_credentials_or_model_messages(tmp_pat
             assert request.headers["authorization"] == "Bearer private-model-token"
             payload = json.loads(request.content)
             retrieved = [msg for msg in payload["messages"] if msg["role"] == "tool"]
+            assert payload.get("tool_choice") == (None if retrieved else "required")
             if len(retrieved) < 2:
                 query = "dataset" if not retrieved else json.loads(retrieved[-1]["content"])[0]["text"].split()[-1]
                 call = {"index": 0, "id": f"call-{len(retrieved)}", "function": {

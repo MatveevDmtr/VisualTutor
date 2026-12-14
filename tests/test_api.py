@@ -201,7 +201,9 @@ class StubModel:
         self.draw = draw
         self.narration_input = None
 
-    async def complete(self, messages, tools, on_text, *, response_schema=None, thinking=False, max_tokens=None):
+    async def complete(
+        self, messages, tools, on_text, *, response_schema=None, thinking=False, max_tokens=None, require_tool=False,
+    ):
         if response_schema:
             fields = response_schema["properties"]
             if "format" in fields:
